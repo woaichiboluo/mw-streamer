@@ -23,6 +23,7 @@ extern "C" {
 #include "mw/streamer/ffmpeg/error.h"
 #include "mw/streamer/ffmpeg/packet.h"
 #include "mw/streamer/ffmpeg/stream_info.h"
+#include "mw/streamer/recorder/recorder.h"
 
 namespace mw::streamer::internal {
 
@@ -87,6 +88,19 @@ class Mp4FileWriter final {
 
   Mp4FileWriter(const Mp4FileWriter&) = delete;
   Mp4FileWriter& operator=(const Mp4FileWriter&) = delete;
+
+  std::optional<RecorderTimestampMapping> timestamp_mapping() const {
+    if (!origin_) return std::nullopt;
+    RecorderTimestampMapping mapping{*origin_, origin_base_, {}};
+    mapping.tracks.reserve(streams_.size());
+    for (std::size_t index = 0; index < streams_.size(); ++index) {
+      const auto& input = streams_[index];
+      const auto* file = context_->streams[index];
+      mapping.tracks.push_back(
+          {input.stream_index, file->index, input.time_base, file->time_base});
+    }
+    return mapping;
+  }
 
   void Write(ffmpeg::Packet packet) {
     const auto found =

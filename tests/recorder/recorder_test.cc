@@ -32,6 +32,7 @@ namespace fs = std::filesystem;
 using mw::streamer::Recorder;
 using mw::streamer::RecorderConfig;
 using mw::streamer::RecorderState;
+using mw::streamer::RecorderTimestampMapping;
 
 class OutputDirectory final {
  public:
@@ -152,7 +153,8 @@ std::size_t DecodeCount(const ffmpeg::StreamInfo& stream,
   return count;
 }
 
-void CheckRecording(const std::string& path, const Media& source) {
+void CheckRecording(const std::string& path, const Media& source,
+                    const RecorderTimestampMapping* mapping = nullptr) {
   const auto input = OpenMedia(path);
   REQUIRE(input->nb_streams == source.streams.size());
   std::vector<ffmpeg::Packet> packets;
@@ -190,6 +192,25 @@ void CheckRecording(const std::string& path, const Media& source) {
         [&](const auto& item) { return item->stream_index == index; });
     REQUIRE(first_original != source.packets.end());
     REQUIRE(first_recorded != packets.end());
+    if (mapping) {
+      const auto track = std::find_if(
+          mapping->tracks.begin(), mapping->tracks.end(),
+          [&](const auto& item) {
+            return item.input_stream_index == original.stream_index;
+          });
+      REQUIRE(track != mapping->tracks.end());
+      CHECK(track->file_stream_index == index);
+      CHECK(av_cmp_q(track->input_time_base, original.time_base) == 0);
+      CHECK(av_cmp_q(track->file_time_base, stream->time_base) == 0);
+      const auto offset =
+          av_rescale_q(mapping->origin_pts, mapping->origin_time_base,
+                       track->input_time_base);
+      const auto mapped =
+          av_rescale_q((*first_original)->pts - offset, track->input_time_base,
+                       track->file_time_base);
+      CHECK((*first_recorded)->pts >= mapped - 1);
+      CHECK((*first_recorded)->pts <= mapped + 1);
+    }
     original_start.push_back(av_rescale_q((*first_original)->pts,
                                           original.time_base, AV_TIME_BASE_Q));
     recorded_start.push_back(av_rescale_q((*first_recorded)->pts,
@@ -271,9 +292,11 @@ TEST_CASE("Recorder writes independently decodable fragmented MP4",
   const OutputDirectory output;
   Recorder recorder;
   CHECK(recorder.status().state == RecorderState::kStopped);
+  CHECK_FALSE(recorder.timestamp_mapping());
   CHECK_FALSE(recorder.TrySubmitPacket(media.packets.front()));
   const auto path = output.File("record.mp4");
   REQUIRE(recorder.Start(media.streams, RecorderConfig{path}));
+  CHECK_FALSE(recorder.timestamp_mapping());
   CHECK_FALSE(
       recorder.Start(media.streams, RecorderConfig{output.File("other.mp4")}));
   const auto original = media.packets.front().Clone();
@@ -296,7 +319,17 @@ TEST_CASE("Recorder writes independently decodable fragmented MP4",
   REQUIRE(media.packets.front()->size == original->size);
   CHECK(std::equal(original->data, original->data + original->size,
                    media.packets.front()->data));
-  CheckRecording(path, media);
+  const auto mapping = recorder.timestamp_mapping();
+  REQUIRE(mapping);
+  CHECK(mapping->tracks.size() == media.streams.size());
+  CHECK(av_compare_ts(mapping->origin_pts, mapping->origin_time_base, 10,
+                      AVRational{1, 1}) == 0);
+  CheckRecording(path, media, &*mapping);
+  REQUIRE(
+      recorder.Start(media.streams, RecorderConfig{output.File("next.mp4")}));
+  CHECK_FALSE(recorder.timestamp_mapping());
+  recorder.Stop();
+  CHECK_FALSE(recorder.timestamp_mapping());
 }
 
 TEST_CASE("Recorder preserves raw AAC without AudioSpecificConfig",
@@ -451,7 +484,9 @@ TEST_CASE("Recorder converts ADTS AAC into decodable fragmented MP4",
   auto adts_source = original;
   adts_source.streams.front().time_base = stream.time_base;
   adts_source.packets = std::move(snapshots);
-  CheckRecording(path, adts_source);
+  const auto mapping = recorder.timestamp_mapping();
+  REQUIRE(mapping);
+  CheckRecording(path, adts_source, &*mapping);
 }
 
 TEST_CASE("Recorder Drain finalizes asynchronously before Stop joins",

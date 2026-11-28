@@ -6,6 +6,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,20 @@ struct RecorderStatus {
   // Queue overflow only. Rejected calls outside kRunning are not counted.
   std::uint64_t dropped_packets = 0;
   std::string error;
+};
+
+struct RecorderTrackTimestampMapping {
+  int input_stream_index;
+  int file_stream_index;
+  AVRational input_time_base;
+  AVRational file_time_base;
+};
+
+struct RecorderTimestampMapping {
+  // The common presentation origin actually subtracted by the recorder.
+  std::int64_t origin_pts;
+  AVRational origin_time_base;
+  std::vector<RecorderTrackTimestampMapping> tracks;
 };
 
 // Standalone asynchronous encoded-packet recorder; does not require Init or
@@ -79,6 +94,13 @@ class MW_STREAMER_API Recorder final {
   // packet with a rate-limited WARN; no keyframe recovery or timestamp repair.
   bool TrySubmitPacket(const ffmpeg::Packet& packet);
   RecorderStatus status() const;
+  // Thread-safe snapshot for the current or most recent recording. A new
+  // recording starts with an empty mapping until its muxer accepts a packet.
+  // For a track, rescale the origin into input_time_base, subtract it from
+  // the input PTS, then rescale the result into file_time_base. The mapping
+  // describes the clock even if a particular packet was dropped or the file
+  // is incomplete. Stop preserves it.
+  std::optional<RecorderTimestampMapping> timestamp_mapping() const;
   // Rejects submissions and asks the writer to drain/finalize asynchronously.
   // Safe concurrently with submissions/status. Stop still joins the worker.
   void Drain() noexcept;

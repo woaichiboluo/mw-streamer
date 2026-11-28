@@ -76,6 +76,7 @@ class Recorder::Impl final {
     streams_ = streams;
     config_ = std::move(config);
     status_ = {};
+    timestamp_mapping_.reset();
     status_.state = RecorderState::kRunning;
     last_warning_ = {};
     MW_LOG_DEBUG(
@@ -134,6 +135,11 @@ class Recorder::Impl final {
     return status_;
   }
 
+  std::optional<RecorderTimestampMapping> timestamp_mapping() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return timestamp_mapping_;
+  }
+
   void Drain() noexcept {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -181,6 +187,8 @@ class Recorder::Impl final {
         writer.Write(std::move(*packet));
         {
           std::lock_guard<std::mutex> lock(mutex_);
+          if (!timestamp_mapping_)
+            timestamp_mapping_ = writer.timestamp_mapping();
           ++status_.written_packets;
           MW_LOG_TRACE("streamer",
                        "Recorder 完成写包: instance={} written={} queue={} "
@@ -192,6 +200,8 @@ class Recorder::Impl final {
       writer.Finish();
       {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!timestamp_mapping_)
+          timestamp_mapping_ = writer.timestamp_mapping();
         status_.state = RecorderState::kStopped;
         MW_LOG_DEBUG("streamer",
                      "Recorder 排空完成: instance={} written={} dropped={} "
@@ -245,6 +255,7 @@ class Recorder::Impl final {
   std::vector<ffmpeg::StreamInfo> streams_;
   RecorderConfig config_;
   RecorderStatus status_;
+  std::optional<RecorderTimestampMapping> timestamp_mapping_;
   std::shared_ptr<OnError> on_error_;
   std::chrono::steady_clock::time_point last_warning_{};
   Thread worker_;
@@ -267,6 +278,10 @@ bool Recorder::TrySubmitPacket(const ffmpeg::Packet& packet) {
 }
 
 RecorderStatus Recorder::status() const { return impl_->status(); }
+
+std::optional<RecorderTimestampMapping> Recorder::timestamp_mapping() const {
+  return impl_->timestamp_mapping();
+}
 
 void Recorder::Drain() noexcept { impl_->Drain(); }
 
