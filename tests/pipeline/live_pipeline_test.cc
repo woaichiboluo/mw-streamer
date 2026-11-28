@@ -1087,6 +1087,7 @@ TEST_CASE("LivePipeline supports single-track output and restart",
   Observations observations;
   LivePipeline pipeline(config);
   Observe(pipeline, observations);
+  CHECK(pipeline.output_streams().empty());
   for (int session = 0; session < 2; ++session) {
     const auto output = pipeline.AddPushUrl(
         directory.File("session-" + std::to_string(session) + ".mp4"));
@@ -1096,11 +1097,16 @@ TEST_CASE("LivePipeline supports single-track output and restart",
       before = observations.output.size();
     }
     REQUIRE(pipeline.Start(SamplePath()));
+    const auto streams = pipeline.output_streams();
+    REQUIRE(streams.size() == 1);
+    CHECK(streams.front().codec_parameters.get()->codec_type ==
+          (video ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO));
     REQUIRE(observations.Wait([&] {
       return observations.output.size() >= before + 6 ||
              !observations.errors.empty();
     }));
     REQUIRE_THROWS_AS(pipeline.SetOnInputPacket({}), std::logic_error);
+    REQUIRE_THROWS_AS(pipeline.SetOnInputPacketWithInfo({}), std::logic_error);
     REQUIRE_THROWS_AS(pipeline.SetOnOutputPacket({}), std::logic_error);
     REQUIRE_THROWS_AS(pipeline.SetOnError({}), std::logic_error);
     REQUIRE_THROWS_AS(pipeline.media_filter(), std::logic_error);

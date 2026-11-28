@@ -96,6 +96,13 @@ class AvMediaSource::Impl final {
     on_packet_ = std::move(callback);
   }
 
+  void SetOnPacketWithInfo(OnPacketWithInfo callback) {
+    if (worker_.joinable()) {
+      throw std::logic_error("配置 AvMediaSource 回调前需要 Stop");
+    }
+    on_packet_with_info_ = std::move(callback);
+  }
+
   void SetReadSignal(std::weak_ptr<internal::WaitSignal> signal) {
     {
       std::lock_guard lock(mutex_);
@@ -518,6 +525,11 @@ class AvMediaSource::Impl final {
                           : session->audio.get();
       if (!decoder)
         throw std::logic_error("AvMediaSource Packet 缺少对应 Decoder");
+      if (on_packet_with_info_) {
+        on_packet_with_info_(*result.packet, *result.info, session->generation);
+        CheckFailure();
+        if (Stopping()) return false;
+      }
       if (!decoder->PushPacket(*result.packet)) {
         CheckFailure();
         if (const auto failure = decoder->error())
@@ -627,6 +639,7 @@ class AvMediaSource::Impl final {
   bool final_eof_submitted_ = false;
   OnStateChanged on_state_changed_;
   OnPacket on_packet_;
+  OnPacketWithInfo on_packet_with_info_;
   std::weak_ptr<internal::WaitSignal> read_signal_;
   std::string url_;
   Thread worker_;
@@ -643,6 +656,9 @@ void AvMediaSource::SetOnStateChanged(OnStateChanged callback) {
 }
 void AvMediaSource::SetOnPacket(OnPacket callback) {
   impl_->SetOnPacket(std::move(callback));
+}
+void AvMediaSource::SetOnPacketWithInfo(OnPacketWithInfo callback) {
+  impl_->SetOnPacketWithInfo(std::move(callback));
 }
 void AvMediaSource::SetReadSignal(std::weak_ptr<internal::WaitSignal> signal) {
   impl_->SetReadSignal(std::move(signal));

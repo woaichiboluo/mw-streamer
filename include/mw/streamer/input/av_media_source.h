@@ -74,6 +74,11 @@ class MW_STREAMER_API AvMediaSource final {
   // query status/info or RequestStop, but must not change configuration,
   // Start/Stop or destroy the source. Exceptions fail the source.
   using OnPacket = std::function<void(const ffmpeg::Packet&)>;
+  // The packet's own input description and decoder generation, even if the
+  // latest status already describes another connection. The references are
+  // borrowed for the callback. Otherwise follows the OnPacket contract.
+  using OnPacketWithInfo = std::function<void(
+      const ffmpeg::Packet&, const AvInputInfo&, std::uint64_t generation)>;
 
   // Invalid input/retry/decoder configuration throws synchronously.
   explicit AvMediaSource(AvMediaSourceConfig config = {});
@@ -92,6 +97,8 @@ class MW_STREAMER_API AvMediaSource final {
   void SetOnStateChanged(OnStateChanged callback);
   // Register only before Start or after Stop.
   void SetOnPacket(OnPacket callback);
+  // Register only before Start or after Stop, independently of OnPacket.
+  void SetOnPacketWithInfo(OnPacketWithInfo callback);
   // Thread-safe weak wakeup slot for the sole frame consumer. Decoder queues
   // and source state changes notify it directly. Binding wakes it to rescan
   // current frames/status; a notification does not guarantee a readable frame.

@@ -743,13 +743,39 @@ TEST_CASE("AvMediaSource loops retain frame contents and per-track EOF order",
     config.audio_decoder.frame_capacity =
         DecodeNative(*reference.audio).size() * 2 + 2;
   }
+  std::vector<std::uint64_t> packet_generations;
+  bool has_matching_stream_descriptions = true;
   AvMediaSource input(config);
+  input.SetOnPacketWithInfo([&](const ffmpeg::Packet& packet,
+                                const mw::streamer::AvInputInfo& info,
+                                std::uint64_t generation) {
+    packet_generations.push_back(generation);
+    const auto stream = std::find_if(
+        info.streams.begin(), info.streams.end(), [&](const auto& candidate) {
+          return candidate.stream_index == packet->stream_index;
+        });
+    const auto& track = packet->stream_index == info.video_stream_index
+                            ? reference.video
+                            : reference.audio;
+    if (stream == info.streams.end() || !track || !(*stream == track->stream)) {
+      has_matching_stream_descriptions = false;
+    }
+  });
   REQUIRE(input.Start(SamplePath()));
   CheckSource(input, reference, 2, video_first);
   CHECK((input.status().generation >= 1));
   CHECK((input.status().state != AvMediaSourceState::kEnded));
   input.Stop();
   CHECK((input.status().state == AvMediaSourceState::kStopped));
+  CHECK(has_matching_stream_descriptions);
+  const auto packets_per_loop =
+      (reference.video ? reference.video->packets.size() : 0) +
+      (reference.audio ? reference.audio->packets.size() : 0);
+  REQUIRE(packets_per_loop > 0);
+  REQUIRE(packet_generations.size() >= 2 * packets_per_loop);
+  for (std::size_t index = 0; index < packet_generations.size(); ++index) {
+    CHECK(packet_generations[index] == index / packets_per_loop);
+  }
 }
 
 TEST_CASE("AvMediaSource bounded packet queues preserve compressed loop output",

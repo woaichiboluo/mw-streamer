@@ -1,5 +1,6 @@
 #include "mw/streamer/pipeline/live_pipeline.h"
 
+#include <atomic>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -43,11 +44,12 @@ class LivePipeline::Impl final {
           "复制 LivePipeline 音频布局");
       target.audio_channel_layout = audio_format_->ch_layout;
     }
+    scheduler_.SetOnGeneration([this](std::uint64_t generation) {
+      if (clip_) clip_->SetGeneration(generation);
+      processing_generation_.store(generation);
+    });
     if (config_.clip.enabled) {
       clip_ = std::make_unique<internal::ClipOutput>(config_.clip);
-      scheduler_.SetOnGeneration([this](std::uint64_t generation) {
-        clip_->SetGeneration(generation);
-      });
       SetOnVideoMapping({});
       scheduler_.SetOnAudioMapping(
           [this](std::uint64_t generation, const ffmpeg::Frame& output) {
@@ -96,6 +98,10 @@ class LivePipeline::Impl final {
     CheckStopped();
     on_input_packet_ = std::move(callback);
   }
+  void SetOnInputPacketWithInfo(OnInputPacketWithInfo callback) {
+    CheckStopped();
+    source_->SetOnPacketWithInfo(std::move(callback));
+  }
   void SetOnOutputPacket(OnPacket callback) {
     CheckStopped();
     on_output_packet_ = std::move(callback);
@@ -134,6 +140,9 @@ class LivePipeline::Impl final {
     return remuxer_.AddHlsPublish(ip, port, tls);
   }
   Remuxer::OutputInfo output_info() const { return remuxer_.output_info(); }
+  std::vector<ffmpeg::StreamInfo> output_streams() const {
+    return encoder_.streams();
+  }
   void SubmitClip(const ClipRequest& request) noexcept {
     if (clip_) {
       clip_->SubmitClip(request);
@@ -144,6 +153,9 @@ class LivePipeline::Impl final {
   }
   std::uint64_t clip_generation() const noexcept {
     return clip_ ? clip_->generation() : 0;
+  }
+  std::uint64_t processing_generation() const noexcept {
+    return processing_generation_.load();
   }
 
   bool Start(std::string_view url) {
@@ -341,6 +353,7 @@ class LivePipeline::Impl final {
   AvEncoder encoder_;
   Remuxer remuxer_;
   std::unique_ptr<internal::ClipOutput> clip_;
+  std::atomic<std::uint64_t> processing_generation_{0};
   mutable std::mutex mutex_;
   LivePipelineState state_ = LivePipelineState::kStopped;
   bool started_ = false;
@@ -359,6 +372,9 @@ LivePipeline::LivePipeline(const ffmpeg::HwDeviceContext& device,
 LivePipeline::~LivePipeline() = default;
 void LivePipeline::SetOnInputPacket(OnPacket callback) {
   impl_->SetOnInputPacket(std::move(callback));
+}
+void LivePipeline::SetOnInputPacketWithInfo(OnInputPacketWithInfo callback) {
+  impl_->SetOnInputPacketWithInfo(std::move(callback));
 }
 void LivePipeline::SetOnOutputPacket(OnPacket callback) {
   impl_->SetOnOutputPacket(std::move(callback));
@@ -384,11 +400,17 @@ std::string LivePipeline::AddHlsPublish(const std::string& ip,
 Remuxer::OutputInfo LivePipeline::output_info() const {
   return impl_->output_info();
 }
+std::vector<ffmpeg::StreamInfo> LivePipeline::output_streams() const {
+  return impl_->output_streams();
+}
 void LivePipeline::SubmitClip(const ClipRequest& request) noexcept {
   impl_->SubmitClip(request);
 }
 std::uint64_t LivePipeline::clip_generation() const noexcept {
   return impl_->clip_generation();
+}
+std::uint64_t LivePipeline::processing_generation() const noexcept {
+  return impl_->processing_generation();
 }
 bool LivePipeline::Start(std::string_view url) { return impl_->Start(url); }
 LivePipelineState LivePipeline::state() const { return impl_->state(); }

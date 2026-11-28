@@ -65,6 +65,7 @@ struct LivePipelineStatus {
 class MW_STREAMER_API LivePipeline final {
  public:
   using OnPacket = std::function<void(const ffmpeg::Packet&)>;
+  using OnInputPacketWithInfo = AvMediaSource::OnPacketWithInfo;
   using OnVideoMapping = Syncer::OnVideoMapping;
   using OnError = std::function<void(std::exception_ptr)>;
 
@@ -86,6 +87,10 @@ class MW_STREAMER_API LivePipeline final {
   // payloads are read-only; Ref() retains a packet beyond the callback. Packet
   // callback exceptions fail the session.
   void SetOnInputPacket(OnPacket callback);
+  // Same input callback contract, with the packet's own stream description
+  // and decoder generation. The description is borrowed for the callback.
+  // Registered independently of SetOnInputPacket.
+  void SetOnInputPacketWithInfo(OnInputPacketWithInfo callback);
   void SetOnOutputPacket(OnPacket callback);
   // Configure only while stopped. Observes real video on the scheduler driver
   // with the input generation, source-side frame after FPS conversion, and
@@ -116,6 +121,9 @@ class MW_STREAMER_API LivePipeline final {
   std::string AddHlsPublish(const std::string& ip, std::uint16_t port,
                             bool tls = false);
   Remuxer::OutputInfo output_info() const;
+  // Thread-safe snapshot of the encoder track descriptions. Available in
+  // output packet callbacks and empty before encoder initialization.
+  std::vector<ffmpeg::StreamInfo> output_streams() const;
   // Thread-safe, including from business callbacks. Only dispatches to the
   // optional clip output. Missing module logs ERROR; clip validation, IO and
   // completion are logged by that output and never fail this live session.
@@ -128,6 +136,10 @@ class MW_STREAMER_API LivePipeline final {
   // Uses the decoded input generation, starting at zero. Loops/reconnects
   // advance it. Returns zero also when clipping is disabled.
   std::uint64_t clip_generation() const noexcept;
+  // Scheduler input generation, also available when clipping is disabled.
+  // Capture it in the processing callback alongside the source frame. During
+  // a reconnect, the new generation is published before the filter reset.
+  std::uint64_t processing_generation() const noexcept;
 
   // Initializes encoder/output synchronously, then starts input/scheduling.
   // Running means local initialization succeeded, not that a remote input or
