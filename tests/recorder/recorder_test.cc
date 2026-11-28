@@ -1,6 +1,7 @@
 #include "mw/streamer/recorder/recorder.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
@@ -8,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -332,6 +335,76 @@ TEST_CASE("Recorder writes independently decodable fragmented MP4",
   CHECK_FALSE(recorder.timestamp_mapping());
 }
 
+TEST_CASE("Recorder packages H265 and per-frame SEI into HLS VOD",
+          "[recorder][integration][hls]") {
+  Media media(true, true, "h265_aac.mp4");
+  std::vector<const ffmpeg::Packet*> video_packets;
+  for (auto& packet : media.packets) {
+    if (packet->stream_index != 4) continue;
+    // Four-byte NAL length, HEVC prefix SEI, type and payload length, UUID,
+    // per-frame byte and RBSP trailing bits.
+    const auto frame =
+        static_cast<std::uint8_t>(video_packets.size() % 255 + 1);
+    const std::array<std::uint8_t, 26> sei{
+        0,    0,    0,    22,   0x4e, 1,    5,     17,   0x33,
+        0x5d, 0x3d, 0x67, 0xb5, 0x4f, 0x4c, 0x2c,  0x88, 0xa4,
+        0xec, 0xed, 0xb5, 0xfc, 0x6d, 0x57, frame, 0x80};
+    ffmpeg::Packet tagged;
+    REQUIRE(av_new_packet(tagged.get(),
+                          packet->size + static_cast<int>(sei.size())) >= 0);
+    REQUIRE(av_packet_copy_props(tagged.get(), packet.get()) >= 0);
+    auto* slices = std::copy(sei.begin(), sei.end(), tagged->data);
+    std::copy_n(packet->data, packet->size, slices);
+    packet = std::move(tagged);
+    video_packets.push_back(&packet);
+  }
+
+  const OutputDirectory output;
+  const auto path = output.File("record.m3u8");
+  Recorder recorder;
+  REQUIRE(recorder.Start(media.streams, RecorderConfig{path}));
+  for (const auto& packet : media.packets) {
+    REQUIRE(recorder.TrySubmitPacket(packet));
+  }
+  recorder.Stop();
+  const auto status = recorder.status();
+  INFO(status.error);
+  REQUIRE(status.state == RecorderState::kStopped);
+  CHECK(status.written_packets == media.packets.size());
+  const auto mapping = recorder.timestamp_mapping();
+  REQUIRE(mapping);
+  CheckRecording(path, media, &*mapping);
+
+  std::ifstream playlist_file(fs::u8path(path));
+  REQUIRE(playlist_file);
+  const std::string playlist((std::istreambuf_iterator<char>(playlist_file)),
+                             std::istreambuf_iterator<char>());
+  CHECK(playlist.find("#EXT-X-PLAYLIST-TYPE:VOD") != std::string::npos);
+  CHECK(playlist.find("#EXT-X-ENDLIST") != std::string::npos);
+  CHECK(playlist.find("URI=\"record_init.mp4\"") != std::string::npos);
+  CHECK(playlist.find("record_00001.m4s") != std::string::npos);
+
+  const auto input = OpenMedia(path);
+  const auto video =
+      av_find_best_stream(input.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+  REQUIRE(video >= 0);
+  ffmpeg::Packet packet;
+  std::size_t index = 0;
+  int result;
+  while ((result = av_read_frame(input.get(), packet.get())) >= 0) {
+    if (packet->stream_index == video) {
+      REQUIRE(index < video_packets.size());
+      const auto& expected = *video_packets[index++];
+      REQUIRE(packet->size == expected->size);
+      CHECK(std::equal(expected->data, expected->data + expected->size,
+                       packet->data));
+    }
+    packet.Unref();
+  }
+  CHECK(result == AVERROR_EOF);
+  CHECK(index == video_packets.size());
+}
+
 TEST_CASE("Recorder preserves raw AAC without AudioSpecificConfig",
           "[recorder][integration][raw-aac]") {
   bool video = false;
@@ -521,10 +594,9 @@ TEST_CASE("Recorder validates parameters without starting a session",
                   std::invalid_argument);
   CHECK_THROWS_AS(recorder.Start(media.streams, RecorderConfig{}),
                   std::invalid_argument);
-  CHECK_THROWS_AS(
-      recorder.Start(media.streams,
-                     RecorderConfig{output.File("unsupported.m3u8")}),
-      std::invalid_argument);
+  CHECK_THROWS_AS(recorder.Start(media.streams,
+                                 RecorderConfig{output.File("unsupported.ts")}),
+                  std::invalid_argument);
   CHECK_THROWS_AS(
       recorder.Start(media.streams, RecorderConfig{output.File("zero.mp4"), 0}),
       std::invalid_argument);
@@ -648,7 +720,7 @@ TEST_CASE("Recorder notifies once per failed session outside locks",
     recorder.SetOnError({});
   });
   CHECK_THROWS_AS(
-      recorder.Start(media.streams, RecorderConfig{output.File("bad.m3u8")}),
+      recorder.Start(media.streams, RecorderConfig{output.File("bad.ts")}),
       std::invalid_argument);
   CHECK(notifications == 0);
   REQUIRE(recorder.Start(media.streams,

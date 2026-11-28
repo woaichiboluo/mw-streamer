@@ -17,8 +17,8 @@
 namespace mw::streamer {
 
 struct RecorderConfig {
-  // Local .mp4 file, overwritten on Start. The parent directory must exist.
-  // Only fragmented MP4 is supported; URLs and .m3u8 are rejected.
+  // Local .mp4 (fragmented MP4) or .m3u8 (HLS VOD with fMP4 segments).
+  // The parent directory must exist. Generated files replace matching names.
   std::string path;
   // Accounts for queued packet headers, payloads and side data. Excludes the
   // packet being written and FFmpeg's internal muxing/IO buffers.

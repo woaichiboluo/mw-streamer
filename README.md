@@ -19,7 +19,7 @@
 
 ## 离线视频写入
 
-`mw::streamer::VideoWriter` 是独立的本地 MP4 写入组件，不会自动接入
+`mw::streamer::Writer` 是独立的本地 MP4 写入组件，不会自动接入
 `OfflinePipeline`。先初始化 SDK，再以管线使用的同一个 `HwDeviceContext`
 构造 writer；依次调用 `Open(path, AvEncoderConfig)`、`WriteVideo(frame)` /
 `WriteAudio(frame)`，业务缓存全部输出后显式调用 `Finish()`。
@@ -47,6 +47,10 @@ writer 等所有启用轨道首帧到齐后，自动取最早的来源呈现时�
 成功后重复调用 `Finish()` 无操作。异常或取消保留可能存在的部分文件，不报告成功。
 
 ## 编码包交付与录制
+
+`Recorder` 接收已编码的 H.264/H.265 视频包和 AAC 音频包。输出路径为
+`.mp4` 时写入 fragmented MP4，为 `.m3u8` 时写入带 fMP4 分片的 HLS VOD。
+HLS 目标分片时长为 1 秒，视频按源关键帧切片。调用 `Stop()` 等待已提交的包写完，并完成播放列表。
 
 `RemuxPipeline` 默认立即交付输入编码包，不按播放时钟等待。实时流录制不再额外
 节流；本地文件或网络点播文件的转封装按可处理的速度完成，媒体时间戳和播放时长

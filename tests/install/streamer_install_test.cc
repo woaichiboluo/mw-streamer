@@ -45,7 +45,7 @@ int main() {
     mw::streamer::Remuxer remuxer;
     mw::streamer::ffmpeg::HwDeviceContext device(
         mw::streamer::ffmpeg::HwDeviceType::kCpu);
-    mw::streamer::VideoWriter writer(device);
+    mw::streamer::Writer writer(device);
     if (writer.source_start_time()) result = 1;
     writer.RequestStop();
     const auto probe = mw::streamer::AvProbe::Probe("");

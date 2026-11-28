@@ -1,5 +1,5 @@
-#ifndef MW_STREAMER_WRITER_VIDEO_WRITER_H_
-#define MW_STREAMER_WRITER_VIDEO_WRITER_H_
+#ifndef MW_STREAMER_WRITER_WRITER_H_
+#define MW_STREAMER_WRITER_WRITER_H_
 
 #include <cstdint>
 #include <memory>
@@ -13,7 +13,7 @@
 
 namespace mw::streamer {
 
-struct VideoWriterSourceTime {
+struct WriterSourceTime {
   std::int64_t pts;
   AVRational time_base;
 };
@@ -23,14 +23,14 @@ struct VideoWriterSourceTime {
 // may run concurrently. The writer adds no worker: it reuses AvEncoder's
 // workers and synchronously muxes their packets under one lock. Writes wait
 // for encoder capacity; they never discard a frame on backpressure.
-class MW_STREAMER_API VideoWriter final {
+class MW_STREAMER_API Writer final {
  public:
-  explicit VideoWriter(const ffmpeg::HwDeviceContext& device);
+  explicit Writer(const ffmpeg::HwDeviceContext& device);
   // Cancels and joins encoding, then closes the file best-effort. Call Finish
   // explicitly to drain all media and observe file-finalization failures.
-  ~VideoWriter();
-  VideoWriter(const VideoWriter&) = delete;
-  VideoWriter& operator=(const VideoWriter&) = delete;
+  ~Writer();
+  Writer(const Writer&) = delete;
+  Writer& operator=(const Writer&) = delete;
 
   // Single-use session. Local .mp4 path, overwritten; parent must exist.
   // NONE disables an input track, as in AvEncoderConfig. Video dimensions and
@@ -61,7 +61,7 @@ class MW_STREAMER_API VideoWriter final {
   // Empty until all enabled tracks have submitted a first frame. Original
   // source time corresponding to output presentation zero; use this same
   // mapping for offline algorithm metadata. Encoder time-base rounding applies.
-  std::optional<VideoWriterSourceTime> source_start_time() const;
+  std::optional<WriterSourceTime> source_start_time() const;
 
  private:
   class Impl;
@@ -70,4 +70,4 @@ class MW_STREAMER_API VideoWriter final {
 
 }  // namespace mw::streamer
 
-#endif  // MW_STREAMER_WRITER_VIDEO_WRITER_H_
+#endif  // MW_STREAMER_WRITER_WRITER_H_

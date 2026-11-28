@@ -1,9 +1,10 @@
-#ifndef MW_SRC_STREAMER_RECORDER_MP4_FILE_WRITER_H_
-#define MW_SRC_STREAMER_RECORDER_MP4_FILE_WRITER_H_
+#ifndef MW_SRC_STREAMER_RECORDER_PACKET_FILE_WRITER_H_
+#define MW_SRC_STREAMER_RECORDER_PACKET_FILE_WRITER_H_
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <new>
 #include <optional>
@@ -17,6 +18,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/mathematics.h>
+#include <libavutil/mem.h>
 }
 
 #include "mw/streamer/ffmpeg/av_dictionary.h"
@@ -43,16 +45,23 @@ struct BitstreamFilterDeleter {
 };
 
 // The caller serializes file access and retains streams for this lifetime.
-class Mp4FileWriter final {
+class PacketFileWriter final {
  public:
-  Mp4FileWriter(const std::vector<ffmpeg::StreamInfo>& streams,
-                const std::string& path, bool normalize_timestamps = true)
+  PacketFileWriter(const std::vector<ffmpeg::StreamInfo>& streams,
+                   const std::string& path, bool normalize_timestamps = true)
       : streams_(streams), normalize_timestamps_(normalize_timestamps) {
+    const auto local_path = std::filesystem::u8path(path);
+    const bool hls = local_path.extension() == ".m3u8";
+    // Force the local file protocol even for names that contain a colon.
+    const auto file_url = "file:" + path;
+    const auto output_url =
+        hls ? "file:" + std::filesystem::absolute(local_path).generic_u8string()
+            : file_url;
     AVFormatContext* raw = nullptr;
-    const int result =
-        avformat_alloc_output_context2(&raw, nullptr, "mp4", path.c_str());
+    const int result = avformat_alloc_output_context2(
+        &raw, nullptr, hls ? "hls" : "mp4", output_url.c_str());
     context_.reset(raw);
-    FfmpegException::throwIfError(result, "创建录像 MP4 上下文");
+    FfmpegException::throwIfError(result, "创建录像封装上下文");
     if (!context_) throw std::bad_alloc();
     for (const auto& info : streams_) {
       auto* stream = avformat_new_stream(context_.get(), nullptr);
@@ -62,32 +71,48 @@ class Mp4FileWriter final {
                                   info.codec_parameters.get()),
           "复制录像轨道参数");
       stream->codecpar->codec_tag = 0;
+      if (hls && stream->codecpar->codec_id == AV_CODEC_ID_HEVC) {
+        stream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
+      }
       stream->time_base = info.time_base;
       stream->avg_frame_rate = info.frame_rate;
       stream->sample_aspect_ratio = info.sample_aspect_ratio;
     }
-    // Force the local file protocol: even a colon in a filesystem name must
-    // never select another FFmpeg protocol.
-    const auto file_url = "file:" + path;
-    FfmpegException::throwIfError(
-        avio_open(&context_->pb, file_url.c_str(), AVIO_FLAG_WRITE),
-        "打开录像文件");
     ffmpeg::AvDictionary options;
-    // Delay moov until the first fragment so edit lists can represent initial
-    // audio padding and video reorder delay.
-    options.Set("movflags", "frag_keyframe+delay_moov+default_base_moof");
-    options.Set("movie_timescale", "1000000");
-    // Also fragment audio-only recordings and long GOPs to avoid retaining an
-    // entire recording in the muxer. This does not change frame timestamps.
-    options.Set("frag_duration", "1000000");
+    if (hls) {
+      // The recorder already subtracts the presentation origin. In particular,
+      // a negative first video DTS due to B frames must not shift it again.
+      context_->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
+      options.Set("hls_playlist_type", "vod");
+      options.Set("hls_segment_type", "fmp4");
+      options.Set("hls_time", "1");
+      options.Set("hls_segment_options",
+                  "movflags=+delay_moov:movie_timescale=1000000");
+      options.Set("hls_fmp4_init_filename",
+                  local_path.stem().u8string() + "_init.mp4");
+      auto segment = output_url.substr(0, output_url.size() - 5);
+      for (std::size_t pos = 0;
+           (pos = segment.find('%', pos)) != std::string::npos; pos += 2) {
+        segment.insert(pos, 1, '%');
+      }
+      options.Set("hls_segment_filename", segment + "_%05d.m4s");
+    } else {
+      FfmpegException::throwIfError(
+          avio_open(&context_->pb, file_url.c_str(), AVIO_FLAG_WRITE),
+          "打开录像文件");
+      // Delay moov so edit lists can represent audio padding and reorder delay.
+      options.Set("movflags", "frag_keyframe+delay_moov+default_base_moof");
+      options.Set("movie_timescale", "1000000");
+      options.Set("frag_duration", "1000000");
+    }
     FfmpegException::throwIfError(
         avformat_write_header(context_.get(), options.address()),
         "写入录像文件头");
     CheckIo();
   }
 
-  Mp4FileWriter(const Mp4FileWriter&) = delete;
-  Mp4FileWriter& operator=(const Mp4FileWriter&) = delete;
+  PacketFileWriter(const PacketFileWriter&) = delete;
+  PacketFileWriter& operator=(const PacketFileWriter&) = delete;
 
   std::optional<RecorderTimestampMapping> timestamp_mapping() const {
     if (!origin_) return std::nullopt;
@@ -108,7 +133,7 @@ class Mp4FileWriter final {
           return info.stream_index == packet->stream_index;
         });
     if (found == streams_.end())
-      throw std::invalid_argument("MP4 编码包的轨道索引无效");
+      throw std::invalid_argument("录像编码包的轨道索引无效");
     const auto index = static_cast<std::size_t>(found - streams_.begin());
     const auto& info = streams_[index];
     // Match the MP4 muxer's detection: only ADTS needs aac_adtstoasc. Raw AAC
@@ -142,9 +167,11 @@ class Mp4FileWriter final {
     if (audio_filter_) WriteAudio(nullptr);
     FfmpegException::throwIfError(av_write_trailer(context_.get()),
                                   "写入录像文件尾");
-    avio_flush(context_->pb);
-    CheckIo();
-    FfmpegException::throwIfError(avio_closep(&context_->pb), "关闭录像文件");
+    if (context_->pb) {
+      avio_flush(context_->pb);
+      CheckIo();
+      FfmpegException::throwIfError(avio_closep(&context_->pb), "关闭录像文件");
+    }
   }
 
  private:
@@ -195,7 +222,8 @@ class Mp4FileWriter final {
   }
 
   void CheckIo() const {
-    FfmpegException::throwIfError(context_->pb->error, "录像文件 IO");
+    if (context_->pb)
+      FfmpegException::throwIfError(context_->pb->error, "录像文件 IO");
   }
 
   const std::vector<ffmpeg::StreamInfo>& streams_;
@@ -209,4 +237,4 @@ class Mp4FileWriter final {
 
 }  // namespace mw::streamer::internal
 
-#endif  // MW_SRC_STREAMER_RECORDER_MP4_FILE_WRITER_H_
+#endif  // MW_SRC_STREAMER_RECORDER_PACKET_FILE_WRITER_H_

@@ -12,7 +12,7 @@
 
 #include "mw/log.h"
 #include "mw/streamer/platform/thread.h"
-#include "streamer/recorder/mp4_file_writer.h"
+#include "streamer/recorder/packet_file_writer.h"
 
 namespace mw::streamer {
 namespace {
@@ -21,9 +21,12 @@ void Validate(const std::vector<ffmpeg::StreamInfo>& streams,
               const RecorderConfig& config) {
   if (config.path.empty() || config.path.find('\0') != std::string::npos ||
       config.path.find("://") != std::string::npos ||
-      std::filesystem::u8path(config.path).extension() != ".mp4" ||
       config.max_queue_bytes == 0) {
-    throw std::invalid_argument("Recorder 需要本地 .mp4 路径和非零队列上限");
+    throw std::invalid_argument("Recorder 需要本地路径和非零队列上限");
+  }
+  const auto extension = std::filesystem::u8path(config.path).extension();
+  if (extension != ".mp4" && extension != ".m3u8") {
+    throw std::invalid_argument("Recorder 路径需要 .mp4 或 .m3u8 扩展名");
   }
   if (streams.empty() || streams.size() > 2)
     throw std::invalid_argument("Recorder 需要一至两条音视频轨道");
@@ -162,7 +165,7 @@ class Recorder::Impl final {
  private:
   void Run() noexcept {
     try {
-      internal::Mp4FileWriter writer(streams_, config_.path);
+      internal::PacketFileWriter writer(streams_, config_.path);
       MW_LOG_INFO("streamer", "Recorder 开始录像: instance={} path={}",
                   static_cast<const void*>(this), config_.path);
       for (;;) {

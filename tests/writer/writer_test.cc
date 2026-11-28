@@ -1,4 +1,4 @@
-#include "mw/streamer/writer/video_writer.h"
+#include "mw/streamer/writer/writer.h"
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
@@ -33,7 +33,7 @@ namespace {
 namespace ffmpeg = mw::streamer::ffmpeg;
 namespace fs = std::filesystem;
 using mw::streamer::AvEncoderConfig;
-using mw::streamer::VideoWriter;
+using mw::streamer::Writer;
 using Runtime = std::unique_ptr<mw::streamer::MwStreamerContext,
                                 decltype(&mw::streamer::Shutdown)>;
 
@@ -221,12 +221,12 @@ DecodedFile DecodeFile(const std::string& path) {
   return output;
 }
 
-TEST_CASE("VideoWriter 保存全部视频帧并保留缺口与编码重排",
+TEST_CASE("Writer 保存全部视频帧并保留缺口与编码重排",
           "[writer][timing][drain]") {
   const auto runtime = InitRuntime();
   OutputDirectory directory;
   ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
-  VideoWriter writer(cpu);
+  Writer writer(cpu);
   auto config = Config();
   config.max_b_frames = 2;
   config.video_options["preset"] = "medium";
@@ -262,12 +262,12 @@ TEST_CASE("VideoWriter 保存全部视频帧并保留缺口与编码重排",
     CHECK(std::abs(decoded.video_times[index] - expected[index]) < 0.0001);
 }
 
-TEST_CASE("VideoWriter 首帧到达顺序不改变音画偏移并转换解码音频",
+TEST_CASE("Writer 首帧到达顺序不改变音画偏移并转换解码音频",
           "[writer][timing][audio]") {
   const auto runtime = InitRuntime();
   OutputDirectory directory;
   ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
-  VideoWriter writer(cpu);
+  Writer writer(cpu);
   writer.Open(directory.File(), Config(true));
   // Audio arrives first and can exceed the encoder queue's three-frame size
   // before the video origin is known. A serial caller must still make progress.
@@ -303,12 +303,12 @@ TEST_CASE("VideoWriter 首帧到达顺序不改变音画偏移并转换解码音
   CHECK(decoded.first_audible_time < 0.11);
 }
 
-TEST_CASE("VideoWriter 非视频帧格的来源起点仍输出零起点",
+TEST_CASE("Writer 非视频帧格的来源起点仍输出零起点",
           "[writer][timing][origin]") {
   const auto runtime = InitRuntime();
   OutputDirectory directory;
   ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
-  VideoWriter writer(cpu);
+  Writer writer(cpu);
   writer.Open(directory.File(), Config());
   // 100.01 seconds is not an integer multiple of the 1/25 encoder time base.
   for (int index = 0; index < 6; ++index)
@@ -325,12 +325,12 @@ TEST_CASE("VideoWriter 非视频帧格的来源起点仍输出零起点",
                    static_cast<double>(index) / 25.0) < 0.0001);
 }
 
-TEST_CASE("VideoWriter 音频早于视频时保留反向偏移而不按到达顺序归零",
+TEST_CASE("Writer 音频早于视频时保留反向偏移而不按到达顺序归零",
           "[writer][timing][audio][origin]") {
   const auto runtime = InitRuntime();
   OutputDirectory directory;
   ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
-  VideoWriter writer(cpu);
+  Writer writer(cpu);
   writer.Open(directory.File(), Config(true));
   // Deliver the later source track first; the earliest presentation is audio.
   for (int index = 0; index < 4; ++index)
@@ -354,12 +354,12 @@ TEST_CASE("VideoWriter 音频早于视频时保留反向偏移而不按到达顺
   CHECK(decoded.decoded_audio_samples >= 19200);
 }
 
-TEST_CASE("VideoWriter 支持纯音频并排空不足一个 AAC 帧的尾样本",
+TEST_CASE("Writer 支持纯音频并排空不足一个 AAC 帧的尾样本",
           "[writer][audio][drain]") {
   const auto runtime = InitRuntime();
   OutputDirectory directory;
   ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
-  VideoWriter writer(cpu);
+  Writer writer(cpu);
   auto config = Config(true);
   config.video_pixel_format = AV_PIX_FMT_NONE;
   writer.Open(directory.File(), config);
@@ -372,12 +372,12 @@ TEST_CASE("VideoWriter 支持纯音频并排空不足一个 AAC 帧的尾样本"
   CHECK(decoded.first_audible_time < 0.03);
 }
 
-TEST_CASE("VideoWriter 明确报告空任务缺少轨道取消和打开失败",
+TEST_CASE("Writer 明确报告空任务缺少轨道取消和打开失败",
           "[writer][lifecycle][error]") {
   const auto runtime = InitRuntime();
   OutputDirectory directory;
   ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
-  VideoWriter writer(cpu);
+  Writer writer(cpu);
   SECTION("未打开不能写入") {
     CHECK_THROWS(writer.WriteVideo(VideoFrame(9000000)));
   }
@@ -430,12 +430,12 @@ TEST_CASE("VideoWriter 明确报告空任务缺少轨道取消和打开失败",
   }
 }
 
-TEST_CASE("VideoWriter Finish 报告后台编码器的视频布局失败",
+TEST_CASE("Writer Finish 报告后台编码器的视频布局失败",
           "[writer][error][drain]") {
   const auto runtime = InitRuntime();
   OutputDirectory directory;
   ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
-  VideoWriter writer(cpu);
+  Writer writer(cpu);
   writer.Open(directory.File(), Config());
   // Device/layout validation runs on AvEncoder's worker, so WriteVideo may
   // observe it immediately or return before the worker publishes the error.
@@ -450,12 +450,12 @@ TEST_CASE("VideoWriter Finish 报告后台编码器的视频布局失败",
   CHECK_THROWS_AS(writer.Finish(), std::invalid_argument);
 }
 
-TEST_CASE("VideoWriter 跨线程取消正在连续阻塞提交的调用方",
+TEST_CASE("Writer 跨线程取消正在连续阻塞提交的调用方",
           "[writer][cancel][backpressure]") {
   const auto runtime = InitRuntime();
   OutputDirectory directory;
   ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
-  VideoWriter writer(cpu);
+  Writer writer(cpu);
   writer.Open(directory.File(), Config());
   writer.WriteVideo(VideoFrame(9000000));
   std::promise<void> started;
@@ -482,7 +482,7 @@ struct BufferUnref {
   void operator()(AVBufferRef* buffer) const { av_buffer_unref(&buffer); }
 };
 
-TEST_CASE("VideoWriter 复用 CUDA 设备编码硬件帧并保留来源属性",
+TEST_CASE("Writer 复用 CUDA 设备编码硬件帧并保留来源属性",
           "[writer][cuda][timing][drain]") {
   const auto runtime = InitRuntime();
   std::unique_ptr<ffmpeg::HwDeviceContext> device;
@@ -493,7 +493,7 @@ TEST_CASE("VideoWriter 复用 CUDA 设备编码硬件帧并保留来源属性",
     SKIP("CUDA 设备不可用: " << error.what());
   }
   OutputDirectory directory;
-  VideoWriter writer(*device);
+  Writer writer(*device);
   auto config = Config();
   config.width = 256;
   config.height = 256;
