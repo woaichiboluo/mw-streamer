@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "mw/streamer/ffmpeg/codec_parameters.h"
 #include "mw/streamer/ffmpeg/error.h"
 
 namespace mw::streamer::internal {
@@ -22,7 +23,8 @@ struct NalPosition {
   std::size_t header;
 };
 
-int NalLengthSize(const AVCodecContext& codec) {
+template <typename Codec>
+int NalLengthSize(const Codec& codec) {
   if (!codec.extradata || codec.extradata_size == 0 || codec.extradata[0] != 1)
     return 0;
   // lengthSizeMinusOne in AVCDecoderConfigurationRecord or
@@ -121,11 +123,10 @@ class RbspWriter final {
   int zero_run_ = 0;
 };
 
-}  // namespace
-
-void WriteSei(ffmpeg::Packet& packet, const AVCodecContext& codec,
-              const std::vector<std::vector<std::uint8_t>>& messages) {
-  if (messages.empty()) return;
+template <typename Codec>
+std::optional<NalPosition> FindVideoSlice(const ffmpeg::Packet& packet,
+                                          const Codec& codec,
+                                          int& length_size) {
   const bool hevc = codec.codec_id == AV_CODEC_ID_HEVC;
   if (!hevc && codec.codec_id != AV_CODEC_ID_H264)
     throw std::invalid_argument("仅支持将 SEI 写入 H.264 和 H.265 视频包");
@@ -133,7 +134,7 @@ void WriteSei(ffmpeg::Packet& packet, const AVCodecContext& codec,
     throw std::invalid_argument("SEI 需要非空视频包");
 
   const auto size = static_cast<std::size_t>(packet->size);
-  auto length_size = NalLengthSize(codec);
+  length_size = NalLengthSize(codec);
   std::optional<NalPosition> first_slice;
   // Try the configured framing first. Four length bytes may themselves start
   // with 00 00 01, which must not be mistaken for Annex B.
@@ -142,7 +143,17 @@ void WriteSei(ffmpeg::Packet& packet, const AVCodecContext& codec,
     first_slice = ReadAnnexB(packet->data, size, hevc);
     length_size = 0;
   }
-  if (!first_slice) return;
+  return first_slice;
+}
+
+template <typename Codec>
+bool AppendSei(ffmpeg::Packet& packet, const Codec& codec,
+               const std::vector<std::vector<std::uint8_t>>& messages) {
+  int length_size = 0;
+  const auto first_slice = FindVideoSlice(packet, codec, length_size);
+  if (!first_slice) return false;
+  const auto size = static_cast<std::size_t>(packet->size);
+  const bool hevc = codec.codec_id == AV_CODEC_ID_HEVC;
 
   const auto prefix_size =
       static_cast<std::size_t>(length_size ? length_size : 4);
@@ -200,6 +211,36 @@ void WriteSei(ffmpeg::Packet& packet, const AVCodecContext& codec,
   dest = std::copy(nalu.begin(), nalu.end(), dest);
   std::copy(insertion, data + size, dest);
   packet = std::move(output);
+  return true;
+}
+
+}  // namespace
+
+void WriteSei(ffmpeg::Packet& packet, const AVCodecContext& codec,
+              const std::vector<std::vector<std::uint8_t>>& messages) {
+  if (!messages.empty()) AppendSei(packet, codec, messages);
 }
 
 }  // namespace mw::streamer::internal
+
+namespace mw::streamer::ffmpeg {
+
+bool Packet::HasVideoSlice(const CodecParameters& codec) const {
+  const auto* parameters = codec.get();
+  if (!parameters) throw std::invalid_argument("SEI 需要视频编码参数");
+  int length_size = 0;
+  return internal::FindVideoSlice(*this, *parameters, length_size).has_value();
+}
+
+bool Packet::AppendSei(const CodecParameters& codec, const SeiUuid& uuid,
+                       std::string_view data) {
+  const auto* parameters = codec.get();
+  if (!parameters) throw std::invalid_argument("SEI 需要视频编码参数");
+  std::vector<std::vector<std::uint8_t>> messages(1);
+  auto& message = messages.front();
+  message.assign(uuid.begin(), uuid.end());
+  message.insert(message.end(), data.begin(), data.end());
+  return internal::AppendSei(*this, *parameters, messages);
+}
+
+}  // namespace mw::streamer::ffmpeg

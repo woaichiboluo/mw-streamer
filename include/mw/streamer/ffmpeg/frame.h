@@ -1,8 +1,6 @@
 #ifndef MW_STREAMER_FFMPEG_FRAME_H_
 #define MW_STREAMER_FFMPEG_FRAME_H_
 
-#include <array>
-#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -15,8 +13,6 @@ extern "C" {
 #include "mw/streamer/ffmpeg/packet.h"
 
 namespace mw::streamer::ffmpeg {
-
-using SeiUuid = std::array<std::uint8_t, 16>;
 
 struct SeiView {
   SeiUuid uuid;
