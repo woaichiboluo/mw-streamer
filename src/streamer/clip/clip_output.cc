@@ -205,11 +205,22 @@ class ClipOutput::Impl final {
   void SetGeneration(std::uint64_t generation) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (generation == generation_) return;
-    Abort("输入代次改变，丢弃旧剪辑");
-    ClearHistory();
+    const bool awaiting_mapping = task_ && !task_->event_us;
+    const auto event_us = awaiting_mapping
+                              ? NearestOutputTime(task_->source_us, true)
+                              : std::nullopt;
+    mappings_.clear();
+    trimmed_source_through_us_.reset();
     generation_ = generation;
-    MW_LOG_DEBUG("streamer.clip", "剪辑缓存切换代次: generation={}",
+    MW_LOG_DEBUG("streamer.clip", "剪辑输入映射切换代次: generation={}",
                  generation);
+    if (!awaiting_mapping) return;
+    if (!event_us) {
+      Abort("旧输入代次没有可用的事件时间映射");
+      return;
+    }
+    SetEventTime(*event_us);
+    AdvanceTask();
   }
 
   std::uint64_t generation() const noexcept {
@@ -225,19 +236,9 @@ class ClipOutput::Impl final {
     const auto output_us = Microseconds(output->pts, output->time_base);
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_ || generation != generation_) return;
-    if (!first_output_us_) first_output_us_ = output_us;
-    last_source_us_ = source_us;
     mappings_[source_us] = output_us;
     Resolve();
     TrimMappings();
-  }
-
-  void MapAudio(std::uint64_t generation, const ffmpeg::Frame& output) {
-    if (!output.get()) throw std::invalid_argument("剪辑音频映射帧为空");
-    const auto output_us = Microseconds(output->pts, output->time_base);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!running_ || generation != generation_) return;
-    if (!first_audio_us_) first_audio_us_ = output_us;
   }
 
   void SubmitPacket(const ffmpeg::Packet& packet) {
@@ -252,8 +253,6 @@ class ClipOutput::Impl final {
     if (packet->duration < 0) throw std::invalid_argument("剪辑编码包时长无效");
     const auto duration_us =
         av_rescale_q(packet->duration, base, kMicroseconds);
-    const auto first = video ? first_output_us_ : first_audio_us_;
-    if (!first || pts_us < *first) return;
     Cached packet_ref{
         packet.Ref(),
         pts_us,
@@ -273,14 +272,13 @@ class ClipOutput::Impl final {
       cache_bytes_ += packet_ref.bytes;
       audio_.push_back(std::move(packet_ref));
     }
-    Resolve();
-    if (task_ && task_->recorder) FlushAudio();
-    FinishIfReady();
+    AdvanceTask();
     Trim();
   }
 
   void SubmitClip(const ClipRequest& request) {
-    Microseconds(request.time.pts, request.time.time_base);
+    const auto source_us =
+        Microseconds(request.time.pts, request.time.time_base);
     const auto before_us = Duration(request.before);
     const auto after_us = Duration(request.after);
     if (request.event_id.empty() || request.path.empty() ||
@@ -304,19 +302,11 @@ class ClipOutput::Impl final {
                    request.event_id);
       return;
     }
-    // Business events precede ForceFps. Use the same nearest-slot rounding as
-    // that converter, including source pictures dropped during downsampling.
-    const auto source_us =
-        Microseconds(av_rescale_q(request.time.pts, request.time.time_base,
-                                  video_time_base_),
-                     video_time_base_);
     task_.emplace();
     task_->request = request;
     task_->source_us = source_us;
     try {
-      Resolve();
-      if (task_ && task_->recorder) FlushAudio();
-      FinishIfReady();
+      AdvanceTask();
     } catch (...) {
       Abort("无法创建剪辑任务");
       throw;
@@ -367,9 +357,7 @@ class ClipOutput::Impl final {
     audio_.clear();
     mappings_.clear();
     cache_bytes_ = 0;
-    first_output_us_.reset();
-    first_audio_us_.reset();
-    last_source_us_.reset();
+    trimmed_source_through_us_.reset();
     latest_video_us_.reset();
     latest_audio_us_.reset();
   }
@@ -391,18 +379,50 @@ class ClipOutput::Impl final {
     task_.reset();
   }
 
+  std::optional<std::int64_t> NearestOutputTime(
+      std::int64_t source_us, bool generation_finished) const {
+    if (mappings_.empty()) return std::nullopt;
+    const auto next = mappings_.lower_bound(source_us);
+    // While the input is active, wait for the right-hand point so a closer
+    // mapping can still arrive. After a switch, the last point is final.
+    if (next == mappings_.end()) {
+      return generation_finished ? std::optional{mappings_.rbegin()->second}
+                                 : std::nullopt;
+    }
+    if (next == mappings_.begin() || next->first == source_us)
+      return next->second;
+    const auto previous = std::prev(next);
+    // Ordered unsigned differences also work for negative input timestamps.
+    const auto before = static_cast<std::uint64_t>(source_us) -
+                        static_cast<std::uint64_t>(previous->first);
+    const auto after = static_cast<std::uint64_t>(next->first) -
+                       static_cast<std::uint64_t>(source_us);
+    return before <= after ? previous->second : next->second;
+  }
+
+  void SetEventTime(std::int64_t output_us) {
+    task_->event_us = output_us;
+    task_->start_us = Add(output_us, -Duration(task_->request.before));
+    task_->end_us = Add(output_us, Duration(task_->request.after));
+  }
+
+  void AdvanceTask() {
+    Resolve();
+    FlushAudio();
+    FinishIfReady();
+  }
+
   void Resolve() {
     if (!task_ || task_->recorder) return;
     if (!task_->event_us) {
-      const auto mapping = mappings_.find(task_->source_us);
-      if (mapping == mappings_.end()) {
-        if (last_source_us_ && task_->source_us < *last_source_us_)
-          Abort("事件来源时间没有可用的输出映射");
+      if (trimmed_source_through_us_ &&
+          task_->source_us <= *trimmed_source_through_us_) {
+        Abort("事件来源时间的输出映射已被淘汰");
         return;
       }
-      task_->event_us = mapping->second;
-      task_->start_us = Add(*task_->event_us, -Duration(task_->request.before));
-      task_->end_us = Add(*task_->event_us, Duration(task_->request.after));
+      const auto event_us = NearestOutputTime(task_->source_us, false);
+      if (!event_us) return;
+      SetEventTime(*event_us);
     }
     if (videos_.empty() || !latest_video_us_ ||
         *latest_video_us_ < task_->start_us)
@@ -516,10 +536,13 @@ class ClipOutput::Impl final {
                             ? Add(latest->second, -cache_duration_us_)
                             : videos_.front().pts_us;
     for (auto it = mappings_.begin(); it != mappings_.end();) {
-      if (it->second < cutoff)
+      if (it->second < cutoff) {
+        trimmed_source_through_us_ =
+            std::max(trimmed_source_through_us_.value_or(it->first), it->first);
         it = mappings_.erase(it);
-      else
+      } else {
         ++it;
+      }
     }
   }
 
@@ -605,9 +628,7 @@ class ClipOutput::Impl final {
   int nal_length_size_ = 0;
   AVRational video_time_base_{0, 1};
   AVRational audio_time_base_{0, 1};
-  std::optional<std::int64_t> first_output_us_;
-  std::optional<std::int64_t> first_audio_us_;
-  std::optional<std::int64_t> last_source_us_;
+  std::optional<std::int64_t> trimmed_source_through_us_;
   std::optional<std::int64_t> latest_video_us_;
   std::optional<std::int64_t> latest_audio_us_;
   std::map<std::int64_t, std::int64_t> mappings_;
@@ -648,16 +669,6 @@ void ClipOutput::MapVideo(std::uint64_t generation, const ffmpeg::Frame& source,
     impl_->Failed("时间映射", &error);
   } catch (...) {
     impl_->Failed("时间映射", nullptr);
-  }
-}
-void ClipOutput::MapAudio(std::uint64_t generation,
-                          const ffmpeg::Frame& output) noexcept {
-  try {
-    impl_->MapAudio(generation, output);
-  } catch (const std::exception& error) {
-    impl_->Failed("音频代次映射", &error);
-  } catch (...) {
-    impl_->Failed("音频代次映射", nullptr);
   }
 }
 void ClipOutput::SubmitPacket(const ffmpeg::Packet& packet) noexcept {

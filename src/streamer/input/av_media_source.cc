@@ -96,13 +96,6 @@ class AvMediaSource::Impl final {
     on_packet_ = std::move(callback);
   }
 
-  void SetOnPacketWithInfo(OnPacketWithInfo callback) {
-    if (worker_.joinable()) {
-      throw std::logic_error("配置 AvMediaSource 回调前需要 Stop");
-    }
-    on_packet_with_info_ = std::move(callback);
-  }
-
   void SetReadSignal(std::weak_ptr<internal::WaitSignal> signal) {
     {
       std::lock_guard lock(mutex_);
@@ -240,8 +233,7 @@ class AvMediaSource::Impl final {
       if (audio) audio->Stop();
     }
     std::shared_ptr<const AvInputInfo> description;
-    // Description of the last input whose packets were dispatched. State
-    // notifications may describe a newer input before old reads finish.
+    // Input description at the last dispatch, used to detect reopens.
     std::shared_ptr<const AvInputInfo> dispatched_info;
     std::uint64_t generation = 0;
     std::unique_ptr<AvDecoder> video;
@@ -308,7 +300,9 @@ class AvMediaSource::Impl final {
         next.retry_count = connection->retry_count;
         next.retry_delay = connection->retry_delay;
         next.error = connection->error;
-        next.info = connection->info;
+        if (connection->state == AvInputProxyState::kConnected && !next.info) {
+          next.info = connection->info;
+        }
       } else if (state == AvMediaSourceState::kFailed) {
         next.error = failure_;
       } else {
@@ -452,10 +446,7 @@ class AvMediaSource::Impl final {
         case AvInputProxyState::kConnecting:
           Publish(AvMediaSourceState::kConnecting, &event);
           break;
-        case AvInputProxyState::kConnected: {
-          std::lock_guard<std::mutex> lock(mutex_);
-          status_.info = event.info;
-        }
+        case AvInputProxyState::kConnected:
           Initialize(event.info, session);
           Publish(AvMediaSourceState::kRunning, &event);
           break;
@@ -491,16 +482,17 @@ class AvMediaSource::Impl final {
     auto result = proxy_.ReadPacketOrStateChange();
     if (result.status == AvInputReadStatus::kNull) return false;
     Initialize(result.info, session);
-    if (result.status == AvInputReadStatus::kPacket && on_packet_)
-      on_packet_(*result.packet);
     CheckFailure();
     if (Stopping()) return false;
-    if (session->dispatched_info && session->dispatched_info != result.info) {
-      ++session->generation;
-      {
-        std::lock_guard lock(mutex_);
-        status_.generation = session->generation;
-      }
+    const bool input_changed = session->dispatched_info != result.info;
+    const bool reopened = input_changed && session->dispatched_info;
+    if (input_changed) {
+      if (reopened) ++session->generation;
+      std::lock_guard lock(mutex_);
+      status_.info = result.info;
+      status_.generation = session->generation;
+    }
+    if (reopened) {
       // Every reopened input starts a new generation, including normal loops.
       // Wake observers before either blocking Reset submission. Queued frames
       // and EOF retain their own generation until consumers reach new input.
@@ -519,14 +511,15 @@ class AvMediaSource::Impl final {
         Publish(AvMediaSourceState::kDraining);
       }
     } else {
+      result.packet->source_generation_ = session->generation;
       auto* decoder = result.packet->get()->stream_index ==
                               session->description->video_stream_index
                           ? session->video.get()
                           : session->audio.get();
       if (!decoder)
         throw std::logic_error("AvMediaSource Packet 缺少对应 Decoder");
-      if (on_packet_with_info_) {
-        on_packet_with_info_(*result.packet, *result.info, session->generation);
+      if (on_packet_) {
+        on_packet_(*result.packet);
         CheckFailure();
         if (Stopping()) return false;
       }
@@ -639,7 +632,6 @@ class AvMediaSource::Impl final {
   bool final_eof_submitted_ = false;
   OnStateChanged on_state_changed_;
   OnPacket on_packet_;
-  OnPacketWithInfo on_packet_with_info_;
   std::weak_ptr<internal::WaitSignal> read_signal_;
   std::string url_;
   Thread worker_;
@@ -656,9 +648,6 @@ void AvMediaSource::SetOnStateChanged(OnStateChanged callback) {
 }
 void AvMediaSource::SetOnPacket(OnPacket callback) {
   impl_->SetOnPacket(std::move(callback));
-}
-void AvMediaSource::SetOnPacketWithInfo(OnPacketWithInfo callback) {
-  impl_->SetOnPacketWithInfo(std::move(callback));
 }
 void AvMediaSource::SetReadSignal(std::weak_ptr<internal::WaitSignal> signal) {
   impl_->SetReadSignal(std::move(signal));

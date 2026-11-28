@@ -103,28 +103,26 @@ std::int64_t PtsUs(const ffmpeg::Packet& packet) {
   return av_rescale_q(packet->pts, packet->time_base, AV_TIME_BASE_Q);
 }
 
+void MapVideoPacket(ClipOutput& output, const Media& media,
+                    const ffmpeg::Packet& packet, std::uint64_t generation) {
+  const auto& track =
+      media.streams[static_cast<std::size_t>(packet->stream_index)];
+  if (track.codec_parameters.get()->codec_type != AVMEDIA_TYPE_VIDEO) return;
+  ffmpeg::Frame source;
+  ffmpeg::Frame encoded;
+  encoded->pts = packet->pts;
+  encoded->time_base = track.time_base;
+  // The source jumps within one generation. Historical events must use
+  // their actual correspondence rather than the latest source offset.
+  source->pts = packet->pts + av_rescale_q(PtsUs(packet) < 31000000 ? -20 : 20,
+                                           AVRational{1, 1}, track.time_base);
+  source->time_base = track.time_base;
+  output.MapVideo(generation, source, encoded);
+}
+
 void Feed(ClipOutput& output, const Media& media, std::uint64_t generation) {
   for (const auto& packet : media.packets) {
-    const auto& track =
-        media.streams[static_cast<std::size_t>(packet->stream_index)];
-    if (track.codec_parameters.get()->codec_type == AVMEDIA_TYPE_VIDEO) {
-      ffmpeg::Frame source;
-      ffmpeg::Frame encoded;
-      encoded->pts = packet->pts;
-      encoded->time_base = track.time_base;
-      // The source jumps within one generation. Historical events must use
-      // their actual correspondence rather than the latest source offset.
-      source->pts =
-          packet->pts + av_rescale_q(PtsUs(packet) < 31000000 ? -20 : 20,
-                                     AVRational{1, 1}, track.time_base);
-      source->time_base = track.time_base;
-      output.MapVideo(generation, source, encoded);
-    } else {
-      ffmpeg::Frame encoded;
-      encoded->pts = packet->pts;
-      encoded->time_base = track.time_base;
-      output.MapAudio(generation, encoded);
-    }
+    MapVideoPacket(output, media, packet, generation);
     output.SubmitPacket(packet);
   }
 }
@@ -173,8 +171,8 @@ std::size_t Decode(const ffmpeg::StreamInfo& stream,
 }
 
 void CheckClip(const std::string& path, const Media& original,
-               std::int64_t start_us = 30000000, std::int64_t end_us = 31000000,
-               std::int64_t audio_start_us = 0) {
+               std::int64_t start_us = 30000000,
+               std::int64_t end_us = 31000000) {
   REQUIRE(fs::exists(fs::u8path(path)));
   Media clip(path);
   REQUIRE(clip.streams.size() == 2);
@@ -193,13 +191,9 @@ void CheckClip(const std::string& path, const Media& original,
     CHECK(stream.codec_parameters.get()->codec_id ==
           source_stream.codec_parameters.get()->codec_id);
     std::vector<const ffmpeg::Packet*> expected;
-    const auto track_start =
-        stream.codec_parameters.get()->codec_type == AVMEDIA_TYPE_AUDIO
-            ? std::max(start_us, audio_start_us)
-            : start_us;
     for (const auto& packet : original.packets) {
       if (packet->stream_index == stream.stream_index &&
-          PtsUs(packet) >= track_start && PtsUs(packet) < end_us)
+          PtsUs(packet) >= start_us && PtsUs(packet) < end_us)
         expected.push_back(&packet);
     }
     REQUIRE(selected.size() == expected.size());
@@ -249,7 +243,7 @@ TEST_CASE("ClipOutput maps delayed events to historical output GOPs",
   CheckClip(directory.File("history.mp4"), media);
 }
 
-TEST_CASE("ClipOutput waits for an event frame to reach output",
+TEST_CASE("ClipOutput waits for the nearest source mapping",
           "[clip][integration][pending]") {
   const Directory directory;
   const auto media = Source();
@@ -258,7 +252,11 @@ TEST_CASE("ClipOutput waits for an event frame to reach output",
   ClipOutput output(config);
   output.Start(media.streams);
   output.SetGeneration(1);
-  output.SubmitClip(Request(directory.File("pending.mp4")));
+  auto pending = Request(directory.File("pending.mp4"));
+  pending.time.pts = 10549;
+  // 10.5s is closer than 10.6s. Choosing 10.6s would miss the 31s GOP cut.
+  pending.after = 480ms;
+  output.SubmitClip(pending);
   auto invalid = Request(directory.File("invalid.mp4"));
   invalid.time.pts = AV_NOPTS_VALUE;
   output.SubmitClip(invalid);
@@ -268,7 +266,7 @@ TEST_CASE("ClipOutput waits for an event frame to reach output",
   CHECK_FALSE(fs::exists(fs::u8path(directory.File("invalid.mp4"))));
 }
 
-TEST_CASE("ClipOutput discards old-generation events and pending work",
+TEST_CASE("ClipOutput rejects requests for an old input generation",
           "[clip][generation]") {
   const Directory directory;
   const auto media = Source();
@@ -341,17 +339,7 @@ TEST_CASE("ClipOutput starts HEVC CRA clips without external leading pictures",
   request.time.pts = near_boundary ? 10700 : 11500;
   request.after = near_boundary ? 290ms : 200ms;
   output.SubmitClip(request);
-  for (const auto& packet : media.packets) {
-    if (media.streams[static_cast<std::size_t>(packet->stream_index)]
-            .codec_parameters.get()
-            ->codec_type == AVMEDIA_TYPE_AUDIO) {
-      ffmpeg::Frame encoded;
-      encoded->pts = packet->pts;
-      encoded->time_base = packet->time_base;
-      output.MapAudio(1, encoded);
-    }
-    output.SubmitPacket(packet);
-  }
+  for (const auto& packet : media.packets) output.SubmitPacket(packet);
   // A subsequent IDR closes the selected GOP. Its references and the boundary
   // audio packet only advance the watermark; neither belongs in the clip.
   auto boundary_video = video.front()->Ref();
@@ -371,10 +359,6 @@ TEST_CASE("ClipOutput starts HEVC CRA clips without external leading pictures",
   boundary_audio->pts =
       av_rescale_q(32, AVRational{1, 1}, boundary_audio->time_base);
   boundary_audio->dts = boundary_audio->pts;
-  ffmpeg::Frame encoded_audio;
-  encoded_audio->pts = boundary_audio->pts;
-  encoded_audio->time_base = boundary_audio->time_base;
-  output.MapAudio(1, encoded_audio);
   output.SubmitPacket(boundary_audio);
   output.Stop();
   // The 30.99s request needs the 30.9s leading picture that arrives after the
@@ -383,7 +367,7 @@ TEST_CASE("ClipOutput starts HEVC CRA clips without external leading pictures",
             near_boundary ? 30000000 : 31000000, 32000000);
 }
 
-TEST_CASE("ClipOutput excludes delayed audio packets from the previous epoch",
+TEST_CASE("ClipOutput keeps continuous audio and video across input changes",
           "[clip][generation][audio]") {
   const Directory directory;
   const auto media = Source();
@@ -391,32 +375,42 @@ TEST_CASE("ClipOutput excludes delayed audio packets from the previous epoch",
   config.enabled = true;
   ClipOutput output(config);
   output.Start(media.streams);
-  output.SetGeneration(1);
-  Feed(output, media, 1);
-  output.SetGeneration(2);
-  ffmpeg::Frame video_source;
-  ffmpeg::Frame video_output;
-  video_source->pts = 10000000;
-  video_source->time_base = AV_TIME_BASE_Q;
-  video_output->pts = 30000000;
-  video_output->time_base = AV_TIME_BASE_Q;
-  output.MapVideo(2, video_source, video_output);
-  ffmpeg::Frame audio_output;
-  audio_output->pts = 30100000;
-  audio_output->time_base = AV_TIME_BASE_Q;
-  output.MapAudio(2, audio_output);
-  const auto stale = std::find_if(
-      media.packets.begin(), media.packets.end(), [&](const auto& packet) {
-        return media.streams[static_cast<std::size_t>(packet->stream_index)]
-                       .codec_parameters.get()
-                       ->codec_type == AVMEDIA_TYPE_AUDIO &&
-               PtsUs(packet) > 30000000 && PtsUs(packet) < 30100000;
-      });
-  REQUIRE(stale != media.packets.end());
-  output.SubmitPacket(*stale);
-  Feed(output, media, 2);
-  output.SubmitClip(Request(directory.File("new-audio.mp4"), 2));
+  std::uint64_t generation = 1;
+  output.SetGeneration(generation);
+  bool submit_before_switch = true;
+  bool await_mapping_at_switch = false;
+  SECTION("The event already has an output time") {}
+  SECTION("The event still awaits an output time") {
+    await_mapping_at_switch = true;
+  }
+  SECTION("The new generation can use cached output from before the switch") {
+    submit_before_switch = false;
+  }
+  auto request = Request(directory.File("across-switch.mp4"));
+  for (const auto& packet : media.packets) {
+    MapVideoPacket(output, media, packet, generation);
+    if (generation == 1 && PtsUs(packet) == 30500000 &&
+        media.streams[static_cast<std::size_t>(packet->stream_index)]
+                .codec_parameters.get()
+                ->codec_type == AVMEDIA_TYPE_VIDEO) {
+      if (await_mapping_at_switch) {
+        // This request waits for a later mapping. At the switch 10.5s is
+        // the closest old input point, even though the new input has 10.6s.
+        request.time.pts = 10560;
+        request.after = 450ms;
+      }
+      if (submit_before_switch) output.SubmitClip(request);
+      output.SetGeneration(++generation);
+      if (!submit_before_switch) {
+        // The first event in the new input still uses previous output GOPs.
+        request.time = {generation, 10600, {1, 1000}};
+        output.SubmitClip(request);
+      }
+    }
+    // The encoder can finish an already mapped frame after the input changes.
+    output.SubmitPacket(packet);
+  }
+  REQUIRE(generation == 2);
   output.Stop();
-  CheckClip(directory.File("new-audio.mp4"), media, 30000000, 31000000,
-            30100000);
+  CheckClip(directory.File("across-switch.mp4"), media);
 }

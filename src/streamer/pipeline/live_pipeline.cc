@@ -1,6 +1,5 @@
 #include "mw/streamer/pipeline/live_pipeline.h"
 
-#include <atomic>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -46,15 +45,12 @@ class LivePipeline::Impl final {
     }
     scheduler_.SetOnGeneration([this](std::uint64_t generation) {
       if (clip_) clip_->SetGeneration(generation);
-      processing_generation_.store(generation);
+      if (generation > 0 && on_input_generation_finished_)
+        on_input_generation_finished_(generation - 1);
     });
     if (config_.clip.enabled) {
       clip_ = std::make_unique<internal::ClipOutput>(config_.clip);
       SetOnVideoMapping({});
-      scheduler_.SetOnAudioMapping(
-          [this](std::uint64_t generation, const ffmpeg::Frame& output) {
-            clip_->MapAudio(generation, output);
-          });
     }
     source_->SetOnStateChanged([this](const AvMediaSourceStatus& status) {
       MW_LOG_DEBUG(
@@ -98,9 +94,10 @@ class LivePipeline::Impl final {
     CheckStopped();
     on_input_packet_ = std::move(callback);
   }
-  void SetOnInputPacketWithInfo(OnInputPacketWithInfo callback) {
+  void SetOnInputGenerationFinished(
+      std::function<void(std::uint64_t)> callback) {
     CheckStopped();
-    source_->SetOnPacketWithInfo(std::move(callback));
+    on_input_generation_finished_ = std::move(callback);
   }
   void SetOnOutputPacket(OnPacket callback) {
     CheckStopped();
@@ -154,10 +151,6 @@ class LivePipeline::Impl final {
   std::uint64_t clip_generation() const noexcept {
     return clip_ ? clip_->generation() : 0;
   }
-  std::uint64_t processing_generation() const noexcept {
-    return processing_generation_.load();
-  }
-
   bool Start(std::string_view url) {
     {
       std::lock_guard lock(mutex_);
@@ -353,12 +346,12 @@ class LivePipeline::Impl final {
   AvEncoder encoder_;
   Remuxer remuxer_;
   std::unique_ptr<internal::ClipOutput> clip_;
-  std::atomic<std::uint64_t> processing_generation_{0};
   mutable std::mutex mutex_;
   LivePipelineState state_ = LivePipelineState::kStopped;
   bool started_ = false;
   std::exception_ptr error_;
   OnPacket on_input_packet_;
+  std::function<void(std::uint64_t)> on_input_generation_finished_;
   OnPacket on_output_packet_;
   OnError on_error_;
 };
@@ -373,8 +366,9 @@ LivePipeline::~LivePipeline() = default;
 void LivePipeline::SetOnInputPacket(OnPacket callback) {
   impl_->SetOnInputPacket(std::move(callback));
 }
-void LivePipeline::SetOnInputPacketWithInfo(OnInputPacketWithInfo callback) {
-  impl_->SetOnInputPacketWithInfo(std::move(callback));
+void LivePipeline::SetOnInputGenerationFinished(
+    std::function<void(std::uint64_t)> callback) {
+  impl_->SetOnInputGenerationFinished(std::move(callback));
 }
 void LivePipeline::SetOnOutputPacket(OnPacket callback) {
   impl_->SetOnOutputPacket(std::move(callback));
@@ -408,9 +402,6 @@ void LivePipeline::SubmitClip(const ClipRequest& request) noexcept {
 }
 std::uint64_t LivePipeline::clip_generation() const noexcept {
   return impl_->clip_generation();
-}
-std::uint64_t LivePipeline::processing_generation() const noexcept {
-  return impl_->processing_generation();
 }
 bool LivePipeline::Start(std::string_view url) { return impl_->Start(url); }
 LivePipelineState LivePipeline::state() const { return impl_->state(); }

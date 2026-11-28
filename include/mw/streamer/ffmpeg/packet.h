@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 extern "C" {
@@ -10,6 +11,10 @@ extern "C" {
 }
 
 #include "mw/export.h"
+
+namespace mw::streamer {
+class AvMediaSource;
+}
 
 namespace mw::streamer::ffmpeg {
 
@@ -31,6 +36,8 @@ class MW_STREAMER_API Packet final {
   static Packet Clone(const AVPacket& source);
   Packet Clone() const;
   Packet Ref() const;
+  // Set on input packets delivered by AvMediaSource, starting at zero.
+  std::optional<std::uint64_t> source_generation() const noexcept;
   // H.264/HEVC, using the track's extradata to identify NAL framing.
   bool HasVideoSlice(const CodecParameters& codec) const;
   // Adds one unregistered user data message to an encoded H.264/HEVC packet.
@@ -46,7 +53,9 @@ class MW_STREAMER_API Packet final {
   void Unref() noexcept;
 
  private:
+  friend class ::mw::streamer::AvMediaSource;
   AVPacket* packet_ = nullptr;
+  std::optional<std::uint64_t> source_generation_;
 };
 
 }  // namespace mw::streamer::ffmpeg

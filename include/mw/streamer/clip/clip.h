@@ -23,7 +23,8 @@ struct ClipConfig {
 
 struct ClipTime {
   // Capture the generation when the event's source frame enters processing,
-  // not when delayed detection publishes its result.
+  // not when delayed detection publishes its result. Clipping maps this time
+  // to the nearest mapped frame in that input generation.
   std::uint64_t generation = 0;
   std::int64_t pts = AV_NOPTS_VALUE;
   AVRational time_base{0, 1};

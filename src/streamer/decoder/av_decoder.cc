@@ -423,6 +423,7 @@ class AvDecoder::Impl final {
             latency_.Complete(frame->opaque_ref);
             frame->pts = frame->best_effort_timestamp;
             frame->time_base = stream_.time_base;
+            frame.source_generation_ = generation;
             next_pts = FrameEndPts(frame);
             if (!Emit({AvDecoderReadStatus::kFrame, std::move(frame),
                        stream_.stream_index, stream_.time_base, AV_NOPTS_VALUE,

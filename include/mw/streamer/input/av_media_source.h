@@ -39,6 +39,7 @@ struct AvMediaSourceStatus {
   std::chrono::seconds retry_delay{0};
   // Recoverable connection failure in WaitingRetry, terminal failure in Failed.
   std::exception_ptr error;
+  // Input description for generation, available from the initial connection.
   std::shared_ptr<const AvInputInfo> info;
   // Starts at zero and increments before dispatching every reopened input,
   // including normal EOF loops. Queued read results and EOF keep their own
@@ -73,12 +74,9 @@ class MW_STREAMER_API AvMediaSource final {
   // index are unchanged; Ref() to retain storage. Must return promptly. May
   // query status/info or RequestStop, but must not change configuration,
   // Start/Stop or destroy the source. Exceptions fail the source.
+  // During the callback, status().info and status().generation describe the
+  // packet being delivered, including the first packet after a reopen.
   using OnPacket = std::function<void(const ffmpeg::Packet&)>;
-  // The packet's own input description and decoder generation, even if the
-  // latest status already describes another connection. The references are
-  // borrowed for the callback. Otherwise follows the OnPacket contract.
-  using OnPacketWithInfo = std::function<void(
-      const ffmpeg::Packet&, const AvInputInfo&, std::uint64_t generation)>;
 
   // Invalid input/retry/decoder configuration throws synchronously.
   explicit AvMediaSource(AvMediaSourceConfig config = {});
@@ -97,8 +95,6 @@ class MW_STREAMER_API AvMediaSource final {
   void SetOnStateChanged(OnStateChanged callback);
   // Register only before Start or after Stop.
   void SetOnPacket(OnPacket callback);
-  // Register only before Start or after Stop, independently of OnPacket.
-  void SetOnPacketWithInfo(OnPacketWithInfo callback);
   // Thread-safe weak wakeup slot for the sole frame consumer. Decoder queues
   // and source state changes notify it directly. Binding wakes it to rescan
   // current frames/status; a notification does not guarantee a readable frame.
@@ -120,8 +116,8 @@ class MW_STREAMER_API AvMediaSource final {
   AvDecoderReadResult TryReadVideo();
   AvDecoderReadResult TryReadAudio();
   AvMediaSourceStatus status() const;
-  // Latest connection description; read results carry their own stream index
-  // and time base. Returned snapshots outlive the source.
+  // Current input generation's description; read results carry their stream
+  // index and time base. Returned snapshots outlive the source.
   std::shared_ptr<const AvInputInfo> info() const;
 
   // Cooperative cancellation, safe from callbacks; does not join.

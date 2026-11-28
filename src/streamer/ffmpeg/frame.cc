@@ -87,23 +87,27 @@ Frame::Frame(const Frame& other) : Frame() {
   }
   FfmpegException::throwIfError(av_frame_ref(frame_, other.frame_),
                                 "引用 AVFrame");
+  source_generation_ = other.source_generation_;
 }
 
 Frame& Frame::operator=(const Frame& other) {
   if (this != &other) {
     Frame copy(other);
-    std::swap(frame_, copy.frame_);
+    *this = std::move(copy);
   }
   return *this;
 }
 
 Frame::Frame(Frame&& other) noexcept
-    : frame_(std::exchange(other.frame_, nullptr)) {}
+    : frame_(std::exchange(other.frame_, nullptr)),
+      source_generation_(
+          std::exchange(other.source_generation_, std::nullopt)) {}
 
 Frame& Frame::operator=(Frame&& other) noexcept {
   if (this != &other) {
     av_frame_free(&frame_);
     frame_ = std::exchange(other.frame_, nullptr);
+    source_generation_ = std::exchange(other.source_generation_, std::nullopt);
   }
   return *this;
 }
@@ -120,10 +124,16 @@ Frame Frame::Clone() const {
   if (!frame_) {
     throw std::logic_error("不能 Clone 已移动的 Frame");
   }
-  return Clone(*frame_);
+  auto copy = Clone(*frame_);
+  copy.source_generation_ = source_generation_;
+  return copy;
 }
 
 Frame Frame::Ref() const { return Frame(*this); }
+
+std::optional<std::uint64_t> Frame::source_generation() const noexcept {
+  return source_generation_;
+}
 
 const Packet* Frame::GetSourcePacket() const noexcept {
   const auto* reference = frame_ ? frame_->opaque_ref : nullptr;
@@ -140,6 +150,7 @@ void Frame::CopyPropertiesFrom(const Frame& source) {
   }
   FfmpegException::throwIfError(av_frame_copy_props(frame_, source.frame_),
                                 "复制 AVFrame 属性");
+  source_generation_ = source.source_generation_;
 }
 
 void Frame::ClearCrop() noexcept {
@@ -205,6 +216,7 @@ const AVFrame* Frame::operator->() const noexcept { return frame_; }
 AVFrame* Frame::operator->() noexcept { return frame_; }
 
 void Frame::Unref() noexcept {
+  source_generation_.reset();
   if (frame_) {
     av_frame_unref(frame_);
   }

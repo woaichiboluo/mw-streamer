@@ -89,9 +89,10 @@ class MW_STREAMER_API Scheduler final {
   void SetOnAudioFrame(OnAudioFrame callback);
   void SetOnError(OnError callback);
   // Optional live observers, configured while stopped. The input generation
-  // advances on reconnect and loop reopen. Notifications run on
-  // the driver before new-generation business work, and before real video
-  // admission respectively. Must return promptly without reentering lifecycle.
+  // advances on reconnect and loop reopen. Change notifications run on the
+  // driver after the old business reset and before new-generation work.
+  // Video mapping runs before real video admission. Observers must return
+  // promptly without reentering lifecycle.
   void SetOnGeneration(std::function<void(std::uint64_t)> callback);
   void SetOnVideoMapping(Syncer::OnVideoMapping callback);
   void SetOnAudioMapping(

@@ -1,6 +1,7 @@
 #ifndef MW_STREAMER_FFMPEG_FRAME_H_
 #define MW_STREAMER_FFMPEG_FRAME_H_
 
+#include <cstdint>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -11,6 +12,10 @@ extern "C" {
 
 #include "mw/export.h"
 #include "mw/streamer/ffmpeg/packet.h"
+
+namespace mw::streamer {
+class AvDecoder;
+}
 
 namespace mw::streamer::ffmpeg {
 
@@ -34,6 +39,8 @@ class MW_STREAMER_API Frame final {
   static Frame Clone(const AVFrame& source);
   Frame Clone() const;
   Frame Ref() const;
+  // Generation of the decoded source frame, if present.
+  std::optional<std::uint64_t> source_generation() const noexcept;
   void CopyPropertiesFrom(const Frame& source);
   void ClearCrop() noexcept;
 
@@ -57,7 +64,9 @@ class MW_STREAMER_API Frame final {
   void Unref() noexcept;
 
  private:
+  friend class ::mw::streamer::AvDecoder;
   AVFrame* frame_ = nullptr;
+  std::optional<std::uint64_t> source_generation_;
 };
 
 }  // namespace mw::streamer::ffmpeg

@@ -5,7 +5,6 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
-#include <utility>
 
 #include "mw/streamer/ffmpeg/codec_parameters.h"
 #include "mw/streamer/ffmpeg/error.h"
@@ -210,7 +209,8 @@ bool AppendSei(ffmpeg::Packet& packet, const Codec& codec,
   auto* dest = std::copy(data, insertion, output->data);
   dest = std::copy(nalu.begin(), nalu.end(), dest);
   std::copy(insertion, data + size, dest);
-  packet = std::move(output);
+  av_packet_unref(packet.get());
+  av_packet_move_ref(packet.get(), output.get());
   return true;
 }
 

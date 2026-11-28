@@ -65,7 +65,6 @@ struct LivePipelineStatus {
 class MW_STREAMER_API LivePipeline final {
  public:
   using OnPacket = std::function<void(const ffmpeg::Packet&)>;
-  using OnInputPacketWithInfo = AvMediaSource::OnPacketWithInfo;
   using OnVideoMapping = Syncer::OnVideoMapping;
   using OnError = std::function<void(std::exception_ptr)>;
 
@@ -81,16 +80,22 @@ class MW_STREAMER_API LivePipeline final {
   LivePipeline& operator=(LivePipeline&&) = delete;
 
   // Configure only before Start or after Stop. Input packets are observed once
-  // on the source controller before decoding, with native timestamps. Encoded
-  // packets are observed before Remuxer submission, concurrently across the
-  // encoding workers. Callbacks must return promptly. Headers and shared
-  // payloads are read-only; Ref() retains a packet beyond the callback. Packet
-  // callback exceptions fail the session.
+  // on the source controller before decoding, with native timestamps. During
+  // the callback, input_status() describes that packet's input generation and
+  // tracks. Callbacks must return promptly. Headers and shared payloads are
+  // read-only; Ref() retains a packet. Packet callback exceptions fail the
+  // session.
   void SetOnInputPacket(OnPacket callback);
-  // Same input callback contract, with the packet's own stream description
-  // and decoder generation. The description is borrowed for the callback.
-  // Registered independently of SetOnInputPacket.
-  void SetOnInputPacketWithInfo(OnInputPacketWithInfo callback);
+  // Configure while stopped. On a reopen, the scheduler reports the last
+  // retired input generation after the business reset. Every input generation
+  // through that value has stopped delivering input packets and business work.
+  // No notification is sent at startup or while waiting for a reconnect.
+  // Runs on the scheduler driver. Do not call Start/Stop from the callback.
+  void SetOnInputGenerationFinished(
+      std::function<void(std::uint64_t)> callback);
+  // Same registration, lifetime and error rules as SetOnInputPacket. Encoded
+  // packets are observed before Remuxer submission, concurrently across
+  // workers.
   void SetOnOutputPacket(OnPacket callback);
   // Configure only while stopped. Observes real video on the scheduler driver
   // with the input generation, source-side frame after FPS conversion, and
@@ -127,19 +132,13 @@ class MW_STREAMER_API LivePipeline final {
   // Thread-safe, including from business callbacks. Only dispatches to the
   // optional clip output. Missing module logs ERROR; clip validation, IO and
   // completion are logged by that output and never fail this live session.
-  // Event source PTS is rounded to the nearest target-FPS slot before output
-  // mapping, including events from source pictures dropped by ForceFps.
-  // No return value or result callback; request strings are owned on return.
+  // Event source PTS is located approximately on the continuous output
+  // timeline. No return value or result callback; request strings are owned on
+  // return.
   void SubmitClip(const ClipRequest& request) noexcept;
-  // Capture alongside the source frame timestamp when detecting an event;
-  // retain it with asynchronous detections rather than querying at submission.
-  // Uses the decoded input generation, starting at zero. Loops/reconnects
-  // advance it. Returns zero also when clipping is disabled.
+  // Input generation currently used by Clip's time mapping, or zero when
+  // clipping is disabled. Event requests use the source frame's generation.
   std::uint64_t clip_generation() const noexcept;
-  // Scheduler input generation, also available when clipping is disabled.
-  // Capture it in the processing callback alongside the source frame. During
-  // a reconnect, the new generation is published before the filter reset.
-  std::uint64_t processing_generation() const noexcept;
 
   // Initializes encoder/output synchronously, then starts input/scheduling.
   // Running means local initialization succeeded, not that a remote input or

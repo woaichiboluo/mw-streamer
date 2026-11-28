@@ -298,6 +298,9 @@ void CheckSource(AvMediaSource& input, const NativeSource& reference,
     } else {
       REQUIRE((result.status == AvDecoderReadStatus::kFrame));
       REQUIRE(result.frame.has_value());
+      CHECK(result.frame->source_generation() == result.generation);
+      if (const auto* source = result.frame->GetSourcePacket())
+        CHECK(source->source_generation() == result.generation);
       REQUIRE((counts[cycle][index] < expected.size()));
       CAPTURE(cycle, index, counts[cycle][index]);
       CheckRecord(Record(*result.frame->get()),
@@ -501,9 +504,19 @@ TEST_CASE("AvMediaSource retries a missing source and recovers when it appears",
           "[av-media-source][retry][recovery]") {
   TemporaryMedia temporary;
   std::atomic<bool> recovered{false};
+  bool saw_recovered_packet = false;
+  bool recovered_packet_status_matches = false;
   AvMediaSource input(SourceConfig());
   input.SetOnStateChanged([&](const auto& status) {
     if (status.state == AvMediaSourceState::kRunning) recovered = true;
+  });
+  input.SetOnPacket([&](const ffmpeg::Packet& packet) {
+    if (saw_recovered_packet) return;
+    saw_recovered_packet = true;
+    const auto status = input.status();
+    recovered_packet_status_matches =
+        status.generation == 0 && status.info &&
+        packet->stream_index == status.info->video_stream_index;
   });
   REQUIRE(input.Start(temporary.path()));
   REQUIRE(WaitFor([&] {
@@ -520,6 +533,9 @@ TEST_CASE("AvMediaSource retries a missing source and recovers when it appears",
   CHECK((input.status().generation == 0));
   CHECK((input.status().error == nullptr));
   CheckSource(input, ReadNative(temporary.path()));
+  input.Stop();
+  CHECK(saw_recovered_packet);
+  CHECK(recovered_packet_status_matches);
 }
 
 TEST_CASE(
@@ -738,18 +754,25 @@ TEST_CASE("AvMediaSource loops retain frame contents and per-track EOF order",
   }
   const auto reference = ReadNative(SamplePath());
   auto config = SourceConfig(true);
+  config.video_decoder.retain_source_packet = true;
   if (video_first) {
     REQUIRE(reference.audio.has_value());
     config.audio_decoder.frame_capacity =
         DecodeNative(*reference.audio).size() * 2 + 2;
   }
   std::vector<std::uint64_t> packet_generations;
+  std::vector<std::shared_ptr<const mw::streamer::AvInputInfo>> descriptions;
   bool has_matching_stream_descriptions = true;
   AvMediaSource input(config);
-  input.SetOnPacketWithInfo([&](const ffmpeg::Packet& packet,
-                                const mw::streamer::AvInputInfo& info,
-                                std::uint64_t generation) {
-    packet_generations.push_back(generation);
+  input.SetOnPacket([&](const ffmpeg::Packet& packet) {
+    const auto status = input.status();
+    packet_generations.push_back(status.generation);
+    descriptions.push_back(status.info);
+    if (!status.info || packet.source_generation() != status.generation) {
+      has_matching_stream_descriptions = false;
+      return;
+    }
+    const auto& info = *status.info;
     const auto stream = std::find_if(
         info.streams.begin(), info.streams.end(), [&](const auto& candidate) {
           return candidate.stream_index == packet->stream_index;
@@ -775,6 +798,10 @@ TEST_CASE("AvMediaSource loops retain frame contents and per-track EOF order",
   REQUIRE(packet_generations.size() >= 2 * packets_per_loop);
   for (std::size_t index = 0; index < packet_generations.size(); ++index) {
     CHECK(packet_generations[index] == index / packets_per_loop);
+    if (index > 0) {
+      CHECK((descriptions[index] == descriptions[index - 1]) ==
+            (index % packets_per_loop != 0));
+    }
   }
 }
 

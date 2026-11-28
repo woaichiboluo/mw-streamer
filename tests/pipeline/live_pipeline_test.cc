@@ -1106,7 +1106,6 @@ TEST_CASE("LivePipeline supports single-track output and restart",
              !observations.errors.empty();
     }));
     REQUIRE_THROWS_AS(pipeline.SetOnInputPacket({}), std::logic_error);
-    REQUIRE_THROWS_AS(pipeline.SetOnInputPacketWithInfo({}), std::logic_error);
     REQUIRE_THROWS_AS(pipeline.SetOnOutputPacket({}), std::logic_error);
     REQUIRE_THROWS_AS(pipeline.SetOnError({}), std::logic_error);
     REQUIRE_THROWS_AS(pipeline.media_filter(), std::logic_error);
@@ -1392,6 +1391,11 @@ TEST_CASE("LivePipeline loop epochs reject events from a previous source pass",
   std::atomic<int> second_inputs{0};
   std::atomic<std::uint64_t> eof_generation{0};
   std::atomic<std::uint64_t> second_generation{0};
+  std::atomic<std::uint64_t> first_unfinished_generation{0};
+  std::atomic<bool> source_generation_matches{true};
+  pipeline.SetOnInputGenerationFinished([&](std::uint64_t generation) {
+    first_unfinished_generation = generation + 1;
+  });
   pipeline.media_filter().SetOnReset([&] {
     if (first_generation != 0 && pipeline.clip_generation() == first_generation)
       eof_generation = pipeline.clip_generation();
@@ -1399,6 +1403,10 @@ TEST_CASE("LivePipeline loop epochs reject events from a previous source pass",
   pipeline.media_filter().SetOnVideo(
       [&](const ffmpeg::Frame& input) -> std::optional<ffmpeg::Frame> {
         const auto generation = pipeline.clip_generation();
+        if (input.source_generation() != generation ||
+            generation != first_unfinished_generation.load()) {
+          source_generation_matches = false;
+        }
         if (first_generation == 0) first_generation = generation;
         if (generation != last_video_generation) {
           generation_inputs = 0;
@@ -1433,6 +1441,7 @@ TEST_CASE("LivePipeline loop epochs reject events from a previous source pass",
   REQUIRE(observations.Wait([&] { return second_inputs.load() >= 35; }));
   pipeline.Stop();
   CHECK_FALSE(pipeline.error());
+  CHECK(source_generation_matches.load());
   CHECK(eof_generation.load() == first_generation);
   CHECK(second_generation.load() > first_generation);
   CHECK(repeated_pts == first_event.time.pts);

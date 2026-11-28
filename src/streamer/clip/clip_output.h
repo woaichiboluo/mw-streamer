@@ -24,15 +24,14 @@ class ClipOutput final {
 
   void Start(const std::vector<ffmpeg::StreamInfo>& streams);
   void Stop() noexcept;
+  // Finishes the old input mapping. Encoded history and resolved clips
+  // continue on the output timeline across input generation changes.
   void SetGeneration(std::uint64_t generation) noexcept;
   std::uint64_t generation() const noexcept;
   // Called immediately before video encoder admission. Repeated admission
   // attempts are harmless; a mapping alone does not imply an encoded frame.
   void MapVideo(std::uint64_t generation, const ffmpeg::Frame& source,
                 const ffmpeg::Frame& output) noexcept;
-  // Marks the first audio timeline position in this source generation,
-  // excluding delayed encoder packets from the previous generation.
-  void MapAudio(std::uint64_t generation, const ffmpeg::Frame& output) noexcept;
   void SubmitPacket(const ffmpeg::Packet& packet) noexcept;
   void SubmitClip(const ClipRequest& request) noexcept;
 

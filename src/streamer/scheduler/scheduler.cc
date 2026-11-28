@@ -458,7 +458,6 @@ class Scheduler::Impl final {
           generation_ = *pending_generation_;
           pending_generation_.reset();
           if (stopping()) return;
-          if (on_generation_) on_generation_(generation_);
           MW_LOG_DEBUG("streamer",
                        "Scheduler 重连切代，重置业务缓存: generation={}",
                        generation_);
@@ -468,6 +467,7 @@ class Scheduler::Impl final {
           if (!reset_at_eof_) ResetFilter();
           reset_at_eof_ = false;
           if (stopping()) return;
+          if (on_generation_) on_generation_(generation_);
         }
         auto wake = kNoWake;
         for (std::size_t index = 0; index < tracks_.size(); ++index) {
