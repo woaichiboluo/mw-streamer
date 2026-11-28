@@ -65,6 +65,7 @@ struct LivePipelineStatus {
 class MW_STREAMER_API LivePipeline final {
  public:
   using OnPacket = std::function<void(const ffmpeg::Packet&)>;
+  using OnVideoMapping = Syncer::OnVideoMapping;
   using OnError = std::function<void(std::exception_ptr)>;
 
   // CPU by default. The device overload retains the supplied device for both
@@ -86,6 +87,13 @@ class MW_STREAMER_API LivePipeline final {
   // callback exceptions fail the session.
   void SetOnInputPacket(OnPacket callback);
   void SetOnOutputPacket(OnPacket callback);
+  // Configure only while stopped. Observes real video on the scheduler driver
+  // with the input generation, source-side frame after FPS conversion, and
+  // frame stamped for encoding. Runs before encoder admission and may repeat
+  // on backpressure. Standby frames have no mapping. Frame references are
+  // borrowed. Must return promptly; exceptions fail the session.
+  // Available independently of Clip. An empty callback clears the observer.
+  void SetOnVideoMapping(OnVideoMapping callback);
   // First unrecoverable error only, including startup failures. May run on any
   // component worker or lifecycle caller, outside pipeline locks. The original
   // exception is retained; observer exceptions are logged. All callbacks may

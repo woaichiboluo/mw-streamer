@@ -48,11 +48,7 @@ class LivePipeline::Impl final {
       scheduler_.SetOnGeneration([this](std::uint64_t generation) {
         clip_->SetGeneration(generation);
       });
-      scheduler_.SetOnVideoMapping([this](std::uint64_t generation,
-                                          const ffmpeg::Frame& source,
-                                          const ffmpeg::Frame& output) {
-        clip_->MapVideo(generation, source, output);
-      });
+      SetOnVideoMapping({});
       scheduler_.SetOnAudioMapping(
           [this](std::uint64_t generation, const ffmpeg::Frame& output) {
             clip_->MapAudio(generation, output);
@@ -103,6 +99,20 @@ class LivePipeline::Impl final {
   void SetOnOutputPacket(OnPacket callback) {
     CheckStopped();
     on_output_packet_ = std::move(callback);
+  }
+  void SetOnVideoMapping(OnVideoMapping callback) {
+    CheckStopped();
+    if (!clip_ && !callback) {
+      scheduler_.SetOnVideoMapping({});
+      return;
+    }
+    scheduler_.SetOnVideoMapping(
+        [this, callback = std::move(callback)](std::uint64_t generation,
+                                               const ffmpeg::Frame& source,
+                                               const ffmpeg::Frame& output) {
+          if (clip_) clip_->MapVideo(generation, source, output);
+          if (callback) callback(generation, source, output);
+        });
   }
   void SetOnError(OnError callback) {
     CheckStopped();
@@ -352,6 +362,9 @@ void LivePipeline::SetOnInputPacket(OnPacket callback) {
 }
 void LivePipeline::SetOnOutputPacket(OnPacket callback) {
   impl_->SetOnOutputPacket(std::move(callback));
+}
+void LivePipeline::SetOnVideoMapping(OnVideoMapping callback) {
+  impl_->SetOnVideoMapping(std::move(callback));
 }
 void LivePipeline::SetOnError(OnError callback) {
   impl_->SetOnError(std::move(callback));

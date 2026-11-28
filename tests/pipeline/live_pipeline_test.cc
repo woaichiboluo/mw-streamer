@@ -1021,6 +1021,55 @@ TEST_CASE("LivePipeline retains and encodes the top-level standby frame",
   }
 }
 
+TEST_CASE("LivePipeline exposes video PTS mapping with clipping disabled",
+          "[pipeline][integration][mapping]") {
+  const auto runtime = InitRuntime();
+  auto config = Config();
+  config.encoder.audio_sample_format = AV_SAMPLE_FMT_NONE;
+  config.syncer.start_ts = 30s;
+  config.syncer.initial_timeout = 2s;
+  config.syncer.timeout = 2s;
+  struct Mapping {
+    std::uint64_t generation;
+    std::int64_t source_pts;
+    AVRational source_base;
+    std::int64_t output_pts;
+    AVRational output_base;
+  };
+  std::vector<Mapping> mappings;
+  Observations observations;
+  LivePipeline pipeline(config);
+  Observe(pipeline, observations);
+  pipeline.SetOnVideoMapping([&](std::uint64_t generation,
+                                 const ffmpeg::Frame& source,
+                                 const ffmpeg::Frame& output) {
+    std::lock_guard<std::mutex> lock(observations.mutex);
+    mappings.push_back({generation, source->pts, source->time_base, output->pts,
+                        output->time_base});
+  });
+  REQUIRE(pipeline.Start(SamplePath()));
+  REQUIRE(observations.Wait([&] {
+    return (!mappings.empty() && observations.output.size() >= 3) ||
+           !observations.errors.empty();
+  }));
+  REQUIRE_THROWS_AS(pipeline.SetOnVideoMapping({}), std::logic_error);
+  pipeline.Stop();
+
+  REQUIRE(observations.errors.empty());
+  REQUIRE_FALSE(mappings.empty());
+  const auto& first = mappings.front();
+  CHECK(first.generation == 0);
+  CHECK(av_compare_ts(first.source_pts, first.source_base, first.output_pts,
+                      first.output_base) != 0);
+  CHECK(std::any_of(observations.output.begin(), observations.output.end(),
+                    [&](const ffmpeg::Packet& packet) {
+                      return av_compare_ts(packet->pts, packet->time_base,
+                                           first.output_pts,
+                                           first.output_base) == 0;
+                    }));
+  CHECK_NOTHROW(pipeline.SetOnVideoMapping({}));
+}
+
 TEST_CASE("LivePipeline supports single-track output and restart",
           "[pipeline][integration][restart]") {
   const auto runtime = InitRuntime();
@@ -1215,6 +1264,7 @@ void CheckProcessorClip(bool cuda, int output_fps = 25) {
   }
   const ffmpeg::HwDeviceContext device(cuda ? ffmpeg::HwDeviceType::kCuda
                                             : ffmpeg::HwDeviceType::kCpu);
+  std::atomic<bool> received_mapping{false};
   LivePipeline pipeline(device, config);
   std::atomic<int> inputs{0};
   std::atomic<bool> submitted{false};
@@ -1223,6 +1273,10 @@ void CheckProcessorClip(bool cuda, int output_fps = 25) {
   std::atomic<bool> event_off_grid{false};
   std::atomic<bool> event_dropped{false};
   std::optional<std::int64_t> previous_slot;
+  pipeline.SetOnVideoMapping(
+      [&](std::uint64_t, const ffmpeg::Frame&, const ffmpeg::Frame&) {
+        received_mapping = true;
+      });
   pipeline.media_filter().SetOnVideo(
       [&](const ffmpeg::Frame& input) -> std::optional<ffmpeg::Frame> {
         if (cuda) {
@@ -1269,6 +1323,7 @@ void CheckProcessorClip(bool cuda, int output_fps = 25) {
   REQUIRE(observations.Wait([&] { return inputs.load() >= 35; }));
   pipeline.Stop();
   CHECK(submitted.load());
+  CHECK(received_mapping.load());
   CHECK_FALSE(pipeline.error());
   if (cuda) {
     CHECK(saw_cuda.load());
