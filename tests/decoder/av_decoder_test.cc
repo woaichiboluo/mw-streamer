@@ -1,5 +1,6 @@
 #include "mw/streamer/decoder/av_decoder.h"
 
+#include <algorithm>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
@@ -19,6 +20,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/buffer.h>
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/samplefmt.h>
@@ -367,6 +369,62 @@ TEST_CASE("AvDecoder drains delayed B frames before its separate EOF item",
   CheckSource(decoder, source, reference);
   feeder.Join();
   CHECK(decoder.TryReadFrame().status == AvDecoderReadStatus::kNull);
+}
+
+TEST_CASE("AvDecoder retains the original packet across reordered frames",
+          "[av-decoder][source-packet]") {
+  const auto source = ReadSource("h265_aac.mp4", AVMEDIA_TYPE_VIDEO);
+  const auto reference = ReferenceDecode(source.stream, source.packets);
+  REQUIRE(reference.before_eof < reference.frames.size());
+  const auto& first = source.packets.front();
+  REQUIRE(first->buf);
+  const int initial_refs = av_buffer_get_ref_count(first->buf);
+  AvDecoderConfig config;
+  bool retained = true;
+  SECTION("opt in") { config.retain_source_packet = true; }
+  SECTION("off by default") { retained = false; }
+  std::optional<ffmpeg::Frame> saved_frame;
+  {
+    AvDecoder decoder(source.stream, config);
+    SourceFeeder feeder(decoder, source);
+    for (const auto& expected : reference.frames) {
+      const auto output = ReadAvailable(decoder);
+      REQUIRE(output.status == AvDecoderReadStatus::kFrame);
+      REQUIRE(output.frame);
+      const auto* packet = output.frame->GetSourcePacket();
+      if (!retained) {
+        CHECK(packet == nullptr);
+        continue;
+      }
+      const auto corresponding = std::find_if(
+          source.packets.begin(), source.packets.end(),
+          [&](const auto& input) { return input->pts == expected.pts; });
+      REQUIRE(corresponding != source.packets.end());
+      REQUIRE(packet);
+      REQUIRE((*packet)->buf);
+      CHECK((*packet)->buf->buffer == (*corresponding)->buf->buffer);
+      CHECK((*packet)->data == (*corresponding)->data);
+      CHECK((*packet)->pts == (*corresponding)->pts);
+      CHECK((*packet)->dts == (*corresponding)->dts);
+      CHECK((*packet)->opaque_ref == nullptr);
+      if (corresponding == source.packets.begin()) {
+        saved_frame.emplace(output.frame->Ref());
+      }
+    }
+    REQUIRE(ReadAvailable(decoder).status == AvDecoderReadStatus::kEof);
+    feeder.Join();
+  }
+  if (retained) {
+    REQUIRE(saved_frame);
+    const auto* packet = saved_frame->GetSourcePacket();
+    REQUIRE(packet);
+    auto held = packet->Ref();
+    saved_frame.reset();
+    CHECK(held->data == first->data);
+    CHECK(av_buffer_get_ref_count(first->buf) == initial_refs + 1);
+    held.Unref();
+  }
+  CHECK(av_buffer_get_ref_count(first->buf) == initial_refs);
 }
 
 TEST_CASE("AvDecoder queues reset and complete replays in FIFO order",

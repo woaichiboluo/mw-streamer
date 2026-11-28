@@ -5,6 +5,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #include "mw/log.h"
@@ -12,6 +13,7 @@
 #include "mw/streamer/ffmpeg/error.h"
 #include "mw/streamer/platform/blocking_queue.h"
 #include "mw/streamer/platform/thread.h"
+#include "streamer/ffmpeg/source_packet.h"
 #include "streamer/performance/latency.h"
 
 namespace mw::streamer {
@@ -47,6 +49,11 @@ const AVCodec* FindDecoder(const ffmpeg::StreamInfo& stream,
   }
   if (codec->id != id || codec->type != parameters->codec_type) {
     throw std::invalid_argument("AvDecoder 指定解码器与轨道编码不匹配");
+  }
+  if (config.retain_source_packet && codec->wrapper_name &&
+      std::string_view(codec->wrapper_name) == "cuvid") {
+    throw std::invalid_argument(
+        "CUVID 解码器无法关联来源包，请使用 FFmpeg 原生解码器");
   }
   return codec;
 }
@@ -96,7 +103,12 @@ class AvDecoder::Impl final {
                          : PerformanceStage::kDecoderAudio,
                    this, stream_.stream_index);
 #ifdef AV_CODEC_FLAG_COPY_OPAQUE
-    if (latency_.enabled()) context->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+    if (config_.retain_source_packet || latency_.enabled())
+      context->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+#else
+    if (config_.retain_source_packet) {
+      throw std::invalid_argument("当前 FFmpeg 不支持关联解码帧与来源包");
+    }
 #endif
     context->pkt_timebase = stream_.time_base;
     context->thread_count = config_.thread_count;
@@ -447,6 +459,8 @@ class AvDecoder::Impl final {
         // waits for Reset, instead of closing its worker/context.
 #ifdef AV_CODEC_FLAG_COPY_OPAQUE
         if (input.packet && !retry) {
+          if (config_.retain_source_packet)
+            internal::AttachSourcePacket(*input.packet);
           latency_.Attach(input.packet->get()->opaque_ref, latency_.Begin());
         }
 #endif

@@ -12,6 +12,7 @@ extern "C" {
 }
 
 #include "mw/export.h"
+#include "mw/streamer/ffmpeg/packet.h"
 
 namespace mw::streamer::ffmpeg {
 
@@ -47,6 +48,11 @@ class MW_STREAMER_API Frame final {
   // Copies data. Replaces the first message with this UUID, or appends one.
   // Mutate only a frame header owned by the caller.
   void SetSei(const SeiUuid& uuid, std::string_view data);
+
+  // Original compressed packet, if retained by the decoder. Its header has no
+  // opaque metadata. The view borrows from this frame; use Ref() to keep it.
+  // Distinct frames can refer to the same packet, depending on the codec.
+  const Packet* GetSourcePacket() const noexcept;
 
   const AVFrame* get() const noexcept;
   AVFrame* get() noexcept;

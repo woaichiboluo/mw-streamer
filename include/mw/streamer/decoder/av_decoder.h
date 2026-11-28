@@ -34,6 +34,10 @@ struct AvDecoderConfig {
   // Software: 0 selects automatic threading. CUDA maps 0 to 2; explicit
   // counts and FFmpeg's default threading mode are preserved.
   int thread_count = 0;
+  // Keep a read-only reference to the source packet on each decoded frame
+  // for which the codec propagates an association. Use native H.264/HEVC
+  // decoders for CPU or CUDA; *_cuvid decoders reject this option.
+  bool retain_source_packet = false;
 };
 
 enum class AvDecoderReadStatus { kFrame, kEof, kNull };

@@ -3,11 +3,42 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <utility>
 
 #include "mw/streamer/ffmpeg/error.h"
+#include "streamer/ffmpeg/source_packet.h"
+
+namespace mw::streamer::internal {
+namespace {
+
+char kSourcePacketTag;
+
+}  // namespace
+
+void AttachSourcePacket(ffmpeg::Packet& packet) {
+  auto source = std::make_unique<ffmpeg::Packet>(packet.Ref());
+  // Keep the compressed data, with no reverse reference to this wrapper or
+  // any opaque metadata carried by an upstream stage.
+  av_buffer_unref(&source->get()->opaque_ref);
+  source->get()->opaque = nullptr;
+  auto* reference = av_buffer_create(
+      reinterpret_cast<std::uint8_t*>(source.get()), sizeof(ffmpeg::Packet),
+      [](void*, std::uint8_t* data) noexcept {
+        std::default_delete<ffmpeg::Packet>{}(
+            reinterpret_cast<ffmpeg::Packet*>(data));
+      },
+      &kSourcePacketTag, AV_BUFFER_FLAG_READONLY);
+  if (!reference) throw std::bad_alloc();
+  source.release();
+  av_buffer_unref(&packet->opaque_ref);
+  packet->opaque = nullptr;
+  packet->opaque_ref = reference;
+}
+
+}  // namespace mw::streamer::internal
 
 namespace mw::streamer::ffmpeg {
 namespace {
@@ -93,6 +124,15 @@ Frame Frame::Clone() const {
 }
 
 Frame Frame::Ref() const { return Frame(*this); }
+
+const Packet* Frame::GetSourcePacket() const noexcept {
+  const auto* reference = frame_ ? frame_->opaque_ref : nullptr;
+  if (!reference ||
+      av_buffer_get_opaque(reference) != &internal::kSourcePacketTag) {
+    return nullptr;
+  }
+  return reinterpret_cast<const Packet*>(reference->data);
+}
 
 void Frame::CopyPropertiesFrom(const Frame& source) {
   if (!frame_ || !source.frame_) {

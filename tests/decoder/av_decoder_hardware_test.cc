@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
@@ -348,6 +349,11 @@ TEST_CASE(
       AvDecoderConfig cuvid_config = native_config;
       cuvid_config.decoder_name = native_name + "_cuvid";
       cuvid_config.thread_count = 2;
+      cuvid_config.retain_source_packet = true;
+      CHECK_THROWS_AS(AvDecoder(source.stream, device, cuvid_config),
+                      std::invalid_argument);
+      cuvid_config.retain_source_packet = false;
+      native_config.retain_source_packet = true;
       AvDecoder native(source.stream, device, native_config);
       AvDecoder cuvid(source.stream, device, cuvid_config);
       for (int replay = 0; replay < 2; ++replay) {
@@ -372,6 +378,17 @@ TEST_CASE(
             REQUIRE(pool->device_ref != nullptr);
             CHECK(pool->device_ref->data == shared_device);
             CHECK(Download(*result.frame) == expected[index]);
+            if (decoder == &native) {
+              const auto* packet = result.frame->GetSourcePacket();
+              REQUIRE(packet);
+              const auto original =
+                  std::find_if(source.packets.begin(), source.packets.end(),
+                               [&](const auto& item) {
+                                 return item->pts == expected[index].pts;
+                               });
+              REQUIRE(original != source.packets.end());
+              CHECK((*packet)->data == (*original)->data);
+            }
             if (replay == 0 && index == 0) {
               retained.push_back(result.frame->Ref());
               retained_records.push_back(expected[index]);
