@@ -1,6 +1,12 @@
 #ifndef MW_STREAMER_FFMPEG_FRAME_H_
 #define MW_STREAMER_FFMPEG_FRAME_H_
 
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <vector>
+
 extern "C" {
 #include <libavutil/frame.h>
 }
@@ -8,6 +14,13 @@ extern "C" {
 #include "mw/export.h"
 
 namespace mw::streamer::ffmpeg {
+
+using SeiUuid = std::array<std::uint8_t, 16>;
+
+struct SeiView {
+  SeiUuid uuid;
+  std::string_view data;  // Binary bytes, including embedded zeros.
+};
 
 class MW_STREAMER_API Frame final {
  public:
@@ -26,6 +39,14 @@ class MW_STREAMER_API Frame final {
   Frame Ref() const;
   void CopyPropertiesFrom(const Frame& source);
   void ClearCrop() noexcept;
+
+  // User-data-unregistered messages in side-data order. The payload views
+  // borrow storage from this frame and expire when that storage is replaced.
+  std::vector<SeiView> GetSei() const;
+  std::optional<std::string_view> FindSei(const SeiUuid& uuid) const;
+  // Copies data. Replaces the first message with this UUID, or appends one.
+  // Mutate only a frame header owned by the caller.
+  void SetSei(const SeiUuid& uuid, std::string_view data);
 
   const AVFrame* get() const noexcept;
   AVFrame* get() noexcept;

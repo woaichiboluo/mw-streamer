@@ -21,6 +21,7 @@ extern "C" {
 #include "mw/streamer/ffmpeg/codec_context.h"
 #include "mw/streamer/init/init.h"
 #include "remuxer_test_support.h"
+#include "streamer/ffmpeg/sei_packet.h"
 #include "streamer/remuxer/packet_converter.h"
 
 namespace {
@@ -459,6 +460,60 @@ TEST_CASE("avcC与hvcC兼容一至四字节NAL长度和Annex B输入",
         std::string("\0\0\0\1", 4) + padded);
   auto truncated = Packet(stream, std::string("\0\0\0\x7f\x65\x80", 6));
   CHECK_THROWS_AS(converter.Convert(truncated, 20, 40), std::invalid_argument);
+}
+
+TEST_CASE("SEI 写入保留长度前缀视频包和时间属性",
+          "[remuxer][shared][packet][sei]") {
+  const bool hevc = GENERATE(false, true);
+  auto stream = remuxer_test::VideoStream();
+  stream.codec_parameters.get()->codec_id =
+      hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+  std::vector<std::uint8_t> framing(hevc ? 23 : 7);
+  framing[0] = 1;
+  framing[hevc ? 21 : 4] = 0xff;  // Four-byte NAL lengths.
+  AVCodecContext context{};
+  context.codec_id = stream.codec_parameters.get()->codec_id;
+  context.extradata = framing.data();
+  context.extradata_size = static_cast<int>(framing.size());
+
+  const auto with_length = [](const std::string& nal) {
+    std::string bytes;
+    for (int shift = 24; shift >= 0; shift -= 8)
+      bytes.push_back(static_cast<char>((nal.size() >> shift) & 0xff));
+    return bytes + nal;
+  };
+  const std::string aud =
+      hevc ? std::string("\x46\x01\x50", 3) : std::string("\x09\xf0", 2);
+  std::string vcl = hevc ? std::string("\x02\x03", 2) : std::string("\x41", 1);
+  vcl.resize(256, '\x55');  // Length starts with an Annex B-like 00 00 01.
+  std::vector<std::uint8_t> message(16, 0x55);
+  message.insert(message.end(), {0, 0, 1});
+  const std::string prefix = with_length(aud);
+  auto packet = Packet(stream, prefix + with_length(vcl));
+  packet->pts = 50;
+  packet->dts = 48;
+  packet->duration = 2;
+  packet->flags = AV_PKT_FLAG_DISCARD;
+  mw::streamer::internal::WriteSei(packet, context, {message});
+  std::string sei = hevc ? std::string("\x4e\x03", 2) : std::string("\x06", 1);
+  sei.append("\x05\x13", 2);
+  sei.append(16, '\x55');
+  sei.append("\x00\x00\x03\x01\x80", 5);
+  CHECK(std::string(reinterpret_cast<const char*>(packet->data),
+                    static_cast<std::size_t>(packet->size)) ==
+        prefix + with_length(sei) + with_length(vcl));
+  CHECK(packet->pts == 50);
+  CHECK(packet->dts == 48);
+  CHECK(packet->duration == 2);
+  CHECK(packet->flags == AV_PKT_FLAG_DISCARD);
+  CHECK(av_cmp_q(packet->time_base, stream.time_base) == 0);
+  CHECK(packet->stream_index == stream.stream_index);
+
+  auto headers = Packet(stream, prefix);
+  auto* original = headers->data;
+  mw::streamer::internal::WriteSei(headers, context, {message});
+  CHECK(headers->data == original);
+  CHECK(headers->size == static_cast<int>(prefix.size()));
 }
 
 TEST_CASE("包转换逐NAL跳过非法头并保留同包有效NAL与后续音视频",

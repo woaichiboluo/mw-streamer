@@ -18,6 +18,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -28,6 +29,7 @@ extern "C" {
 }
 
 #include "mw/log.h"
+#include "mw/streamer/decoder/av_decoder.h"
 #include "mw/streamer/encoder/av_encoder.h"
 #include "mw/streamer/ffmpeg/frame.h"
 #include "mw/streamer/ffmpeg/hw_device_context.h"
@@ -39,6 +41,9 @@ extern "C" {
 namespace {
 
 namespace ffmpeg = mw::streamer::ffmpeg;
+using mw::streamer::AvDecoder;
+using mw::streamer::AvDecoderConfig;
+using mw::streamer::AvDecoderReadStatus;
 using mw::streamer::AvEncoder;
 using mw::streamer::AvEncoderConfig;
 using mw::streamer::internal::WaitSignal;
@@ -53,9 +58,10 @@ AvEncoderConfig Config() {
   return config;
 }
 
-ffmpeg::Frame VideoFrame(int width = 64, int height = 64) {
+ffmpeg::Frame VideoFrame(int width = 64, int height = 64,
+                         AVPixelFormat format = AV_PIX_FMT_NV12) {
   ffmpeg::Frame frame;
-  frame->format = AV_PIX_FMT_NV12;
+  frame->format = format;
   frame->width = width;
   frame->height = height;
   frame->pts = 90000;
@@ -64,11 +70,13 @@ ffmpeg::Frame VideoFrame(int width = 64, int height = 64) {
   if (av_frame_get_buffer(frame.get(), 0) < 0) {
     throw std::runtime_error("分配视频测试帧失败");
   }
-  for (int plane = 0; plane < 2; ++plane) {
+  const bool planar = format == AV_PIX_FMT_YUV420P;
+  for (int plane = 0; plane < (planar ? 3 : 2); ++plane) {
     const int rows = plane == 0 ? height : height / 2;
+    const int columns = plane == 0 || !planar ? width : width / 2;
     for (int row = 0; row < rows; ++row) {
       std::memset(frame->data[plane] + row * frame->linesize[plane],
-                  plane == 0 ? 80 : 128, static_cast<std::size_t>(width));
+                  plane == 0 ? 80 : 128, static_cast<std::size_t>(columns));
     }
   }
   return frame;
@@ -417,6 +425,130 @@ TEST_CASE("AvEncoder 保留视频非零起点与缺口并换算分数帧率时�
     CHECK(decoded[index]->pts == expected_pts[index]);
   }
   CHECK_FALSE(encoder.TryPushVideo(source));
+}
+
+TEST_CASE("Frame 读取和替换 SEI 时保留其他 UUID 与已有引用",
+          "[av-encoder][sei]") {
+  constexpr ffmpeg::SeiUuid first_uuid{0x91, 0x09};
+  constexpr ffmpeg::SeiUuid second_uuid{0x75, 0xa8};
+  constexpr std::string_view first("\x00\x01\x02", 3);
+  constexpr std::string_view second("\x03\x00\x04", 3);
+  auto frame = VideoFrame();
+  CHECK(frame.GetSei().empty());
+  CHECK_FALSE(frame.FindSei(first_uuid));
+  frame.SetSei(first_uuid, first);
+  frame.SetSei(second_uuid, {});
+  const auto reference = frame.Ref();
+  frame.SetSei(first_uuid, second);
+
+  CHECK(frame.FindSei(first_uuid) == second);
+  CHECK(reference.FindSei(first_uuid) == first);
+  const auto empty = frame.FindSei(second_uuid);
+  REQUIRE(empty);
+  CHECK(empty->empty());
+  CHECK(frame.GetSei().size() == 2);
+}
+
+TEST_CASE("AvEncoder 逐帧写入业务 SEI 并通过 AvDecoder 回读",
+          "[av-encoder][sei][drain]") {
+  auto config = Config();
+  config.audio_sample_format = AV_SAMPLE_FMT_NONE;
+  config.max_b_frames = 2;
+  config.video_options.erase("tune");
+  SECTION("H.264") {
+    config.video_options["x264-params"] = "b-adapt=0:scenecut=0";
+  }
+  SECTION("H.265") {
+    if (!avcodec_find_encoder_by_name("libx265")) {
+      SKIP("当前 FFmpeg 不提供 libx265");
+    }
+    config.video_encoder_name = "libx265";
+    config.video_pixel_format = AV_PIX_FMT_YUV420P;
+    config.video_options["x265-params"] =
+        "b-adapt=0:scenecut=0:pools=none:frame-threads=1";
+  }
+
+  constexpr int frame_count = 12;
+  constexpr int empty_frame = 4;
+  constexpr ffmpeg::SeiUuid uuid{0x75, 0xa8, 0xed, 0x08, 0x3f, 0xac,
+                                 0x4f, 0xc1, 0x9d, 0x87, 0xd2, 0x2e,
+                                 0xb8, 0x2f, 0x00, 0x20};
+  constexpr ffmpeg::SeiUuid secondary_uuid{0x23, 0x11, 0xdd, 0x39};
+  constexpr std::uint8_t escape_sequences[]{0, 0, 0, 0xff, 0, 0, 1, 0xff,
+                                            0, 0, 2, 0xff, 0, 0, 3, 0xff};
+  std::array<std::vector<std::uint8_t>, frame_count> payloads;
+  ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
+  Capture capture;
+  AvEncoder encoder(cpu);
+  capture.Bind(encoder);
+  REQUIRE(encoder.Start(config));
+  const auto streams = encoder.streams();
+  REQUIRE(streams.size() == 1);
+  for (int index = 0; index < frame_count; ++index) {
+    auto frame =
+        VideoFrame(config.width, config.height, config.video_pixel_format);
+    frame->pts = 90000 + 3000 * index;
+    frame->duration = 3000;
+    frame->time_base = {1, 90000};
+    for (int row = 0; row < frame->height; ++row) {
+      std::memset(frame->data[0] + row * frame->linesize[0], 35 + 13 * index,
+                  static_cast<std::size_t>(frame->width));
+    }
+    frame->opaque_ref = av_buffer_alloc(1);
+    REQUIRE(frame->opaque_ref);
+    frame->opaque_ref->data[0] = static_cast<std::uint8_t>(index);
+    if (index != empty_frame) {
+      auto& payload = payloads[static_cast<std::size_t>(index)];
+      // 包含 UUID 后分别是 254、255 和 256 字节。
+      payload.resize(238 + index % 3, static_cast<std::uint8_t>(index));
+      std::copy(std::begin(escape_sequences), std::end(escape_sequences),
+                payload.begin());
+      frame.SetSei(uuid, {reinterpret_cast<const char*>(payload.data()),
+                          payload.size()});
+    }
+    if (index == 0) frame.SetSei(secondary_uuid, {});
+    REQUIRE(RetryUntilAccepted([&] { return encoder.TryPushVideo(frame); }));
+  }
+  encoder.Stop();
+  REQUIRE_FALSE(encoder.error());
+  REQUIRE(capture.packets.size() == frame_count);
+  bool reordered = false;
+  AvDecoderConfig decoder_config;
+  decoder_config.packet_capacity = frame_count + 1;
+  decoder_config.frame_capacity = frame_count + 1;
+  AvDecoder decoder(streams.front(), cpu, decoder_config);
+  for (std::size_t index = 0; index < capture.packets.size(); ++index) {
+    const auto& packet = capture.packets[index];
+    if (index && packet->pts < capture.packets[index - 1]->pts)
+      reordered = true;
+    REQUIRE(packet->opaque_ref);
+    CHECK(packet->opaque_ref->data[0] == packet->pts - 30);
+    REQUIRE(decoder.PushPacket(packet));
+  }
+  CHECK(reordered);
+  REQUIRE(decoder.PushEof());
+  for (int index = 0; index < frame_count; ++index) {
+    const auto decoded = decoder.ReadFrame();
+    REQUIRE(decoded.status == AvDecoderReadStatus::kFrame);
+    REQUIRE(decoded.frame);
+    const auto& frame = *decoded.frame;
+    CHECK(frame->pts == 30 + index);
+    CHECK(std::abs(frame->data[0][0] - (35 + 13 * index)) <= 4);
+    const auto message = frame.FindSei(uuid);
+    if (index == empty_frame) {
+      CHECK_FALSE(message);
+    } else {
+      REQUIRE(message);
+      const auto& payload = payloads[static_cast<std::size_t>(index)];
+      const std::string_view expected(
+          reinterpret_cast<const char*>(payload.data()), payload.size());
+      CHECK(*message == expected);
+    }
+    const auto secondary = frame.FindSei(secondary_uuid);
+    CHECK(secondary.has_value() == (index == 0));
+    if (secondary) CHECK(secondary->empty());
+  }
+  CHECK(decoder.ReadFrame().status == AvDecoderReadStatus::kEof);
 }
 
 TEST_CASE("AvEncoder 自行对齐 AAC frame_size 并在 Stop 排空尾部",
@@ -1259,7 +1391,11 @@ TEST_CASE("AvEncoder 共享 CUDA 设备支持 CPU 上传与 GPU 帧直接编码"
   const auto streams = encoder.streams();
   REQUIRE(streams.size() == 1);
   CHECK(streams[0].codec_parameters.get()->codec_id == AV_CODEC_ID_H264);
-  const auto cpu = VideoFrame(config.width, config.height);
+  constexpr ffmpeg::SeiUuid sei_uuid{0x83, 0x53, 0x32, 0x06};
+  constexpr std::string_view cpu_sei("\x00\x00\x01", 3);
+  constexpr std::string_view gpu_sei("\x00\x00\x03", 3);
+  auto cpu = VideoFrame(config.width, config.height);
+  cpu.SetSei(sei_uuid, cpu_sei);
   REQUIRE(encoder.TryPushVideo(cpu));
   REQUIRE(capture.WaitPackets(1));
   auto gpu = GpuFrame(*device, AV_PIX_FMT_NV12, config.width, config.height);
@@ -1267,6 +1403,7 @@ TEST_CASE("AvEncoder 共享 CUDA 设备支持 CPU 上传与 GPU 帧直接编码"
       reinterpret_cast<const AVHWFramesContext*>(gpu->hw_frames_ctx->data);
   REQUIRE(pool->device_ref->data == device->get()->data);
   gpu->pts = 93000;
+  gpu.SetSei(sei_uuid, gpu_sei);
   REQUIRE(encoder.TryPushVideo(gpu));
   encoder.Stop();
   CHECK_FALSE(encoder.error());
@@ -1275,6 +1412,8 @@ TEST_CASE("AvEncoder 共享 CUDA 设备支持 CPU 上传与 GPU 帧直接编码"
   CHECK(capture.packets[1]->pts == 31);
   const auto frames = Decode(streams[0], capture.packets);
   REQUIRE(frames.size() == 2);
+  CHECK(frames[0].FindSei(sei_uuid) == cpu_sei);
+  CHECK(frames[1].FindSei(sei_uuid) == gpu_sei);
   for (const auto& frame : frames) {
     CHECK(frame->width == config.width);
     CHECK(frame->height == config.height);

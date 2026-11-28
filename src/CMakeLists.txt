@@ -34,6 +34,7 @@ set(MW_STREAMER_SOURCES
     streamer/ffmpeg/error.cc
     streamer/ffmpeg/filter_graph.cc
     streamer/ffmpeg/frame.cc
+    streamer/ffmpeg/sei_packet.cc
     streamer/ffmpeg/hw_device_context.cc
     streamer/ffmpeg/packet.cc
     streamer/ffmpeg/stream_info.cc

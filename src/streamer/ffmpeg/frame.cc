@@ -1,5 +1,8 @@
 #include "mw/streamer/ffmpeg/frame.h"
 
+#include <algorithm>
+#include <cstring>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -7,6 +10,31 @@
 #include "mw/streamer/ffmpeg/error.h"
 
 namespace mw::streamer::ffmpeg {
+namespace {
+
+bool IsSei(const AVFrameSideData& side_data) {
+  return side_data.type == AV_FRAME_DATA_SEI_UNREGISTERED &&
+         side_data.size >= SeiUuid{}.size();
+}
+
+AVFrameSideData* FindSeiSideData(const AVFrame& frame, const SeiUuid& uuid) {
+  for (int index = 0; index < frame.nb_side_data; ++index) {
+    auto* side_data = frame.side_data[index];
+    if (IsSei(*side_data) &&
+        std::equal(uuid.begin(), uuid.end(), side_data->data)) {
+      return side_data;
+    }
+  }
+  return nullptr;
+}
+
+std::string_view SeiData(const AVFrameSideData& side_data) {
+  constexpr auto uuid_size = SeiUuid{}.size();
+  return {reinterpret_cast<const char*>(side_data.data + uuid_size),
+          side_data.size - uuid_size};
+}
+
+}  // namespace
 
 Frame::Frame() : frame_(av_frame_alloc()) {
   if (!frame_) {
@@ -82,6 +110,50 @@ void Frame::ClearCrop() noexcept {
   frame_->crop_bottom = 0;
   frame_->crop_left = 0;
   frame_->crop_right = 0;
+}
+
+std::vector<SeiView> Frame::GetSei() const {
+  std::vector<SeiView> messages;
+  if (!frame_) return messages;
+  for (int index = 0; index < frame_->nb_side_data; ++index) {
+    const auto& side_data = *frame_->side_data[index];
+    if (!IsSei(side_data)) continue;
+    SeiView& message = messages.emplace_back();
+    std::copy_n(side_data.data, message.uuid.size(), message.uuid.begin());
+    message.data = SeiData(side_data);
+  }
+  return messages;
+}
+
+std::optional<std::string_view> Frame::FindSei(const SeiUuid& uuid) const {
+  if (!frame_) return std::nullopt;
+  if (const auto* message = FindSeiSideData(*frame_, uuid)) {
+    return SeiData(*message);
+  }
+  return std::nullopt;
+}
+
+void Frame::SetSei(const SeiUuid& uuid, std::string_view data) {
+  if (!frame_) throw std::logic_error("不能设置已移动 Frame 的 SEI");
+  if (data.size() > std::numeric_limits<std::size_t>::max() - uuid.size())
+    throw std::length_error("SEI 数据长度溢出");
+  const auto size = uuid.size() + data.size();
+  auto* buffer = av_buffer_alloc(size);
+  if (!buffer) throw std::bad_alloc();
+  std::memcpy(buffer->data, uuid.data(), uuid.size());
+  if (!data.empty()) {
+    std::memcpy(buffer->data + uuid.size(), data.data(), data.size());
+  }
+  if (auto* message = FindSeiSideData(*frame_, uuid)) {
+    av_buffer_unref(&message->buf);
+    message->buf = buffer;
+    message->data = buffer->data;
+    message->size = buffer->size;
+  } else if (!av_frame_new_side_data_from_buf(
+                 frame_, AV_FRAME_DATA_SEI_UNREGISTERED, buffer)) {
+    av_buffer_unref(&buffer);
+    throw std::bad_alloc();
+  }
 }
 
 const AVFrame* Frame::get() const noexcept { return frame_; }

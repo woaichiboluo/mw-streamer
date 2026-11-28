@@ -5,12 +5,14 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 extern "C" {
 #include <libavutil/mathematics.h>
@@ -25,6 +27,7 @@ extern "C" {
 #include "mw/streamer/platform/blocking_queue.h"
 #include "mw/streamer/platform/thread.h"
 #include "streamer/ffmpeg/audio_frame_adapter.h"
+#include "streamer/ffmpeg/sei_packet.h"
 #include "streamer/performance/latency.h"
 
 namespace mw::streamer {
@@ -33,6 +36,60 @@ namespace {
 constexpr std::size_t kFrameCapacity = 3;
 constexpr int kVideoIndex = 0;
 constexpr int kAudioIndex = 1;
+
+bool SupportsSei(AVCodecID codec) {
+  return codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC;
+}
+
+char encoder_sei_marker;
+
+struct EncoderSei {
+  ~EncoderSei() { av_buffer_unref(&original_opaque); }
+
+  AVBufferRef* original_opaque = nullptr;
+  std::vector<std::vector<std::uint8_t>> messages;
+};
+
+void AttachEncoderSei(AVCodecContext& context, ffmpeg::Frame& frame) {
+  if (!SupportsSei(context.codec_id)) return;
+  const auto messages = frame.GetSei();
+  if (messages.empty()) return;
+  if (!(context.flags & AV_CODEC_FLAG_COPY_OPAQUE)) {
+    throw std::invalid_argument("当前编码器不支持将视频帧 SEI 关联到输出包");
+  }
+
+  auto sei = std::make_unique<EncoderSei>();
+  sei->messages.reserve(messages.size());
+  for (const auto& message : messages) {
+    auto& bytes = sei->messages.emplace_back();
+    bytes.reserve(message.uuid.size() + message.data.size());
+    bytes.insert(bytes.end(), message.uuid.begin(), message.uuid.end());
+    bytes.insert(bytes.end(), message.data.begin(), message.data.end());
+  }
+  auto* reference = av_buffer_create(
+      reinterpret_cast<std::uint8_t*>(sei.get()), sizeof(EncoderSei),
+      [](void*, std::uint8_t* data) noexcept {
+        std::default_delete<EncoderSei>{}(reinterpret_cast<EncoderSei*>(data));
+      },
+      &encoder_sei_marker, AV_BUFFER_FLAG_READONLY);
+  if (!reference) throw std::bad_alloc();
+  sei->original_opaque = std::exchange(frame->opaque_ref, reference);
+  sei.release();
+  // The packet writer owns SEI insertion even if the codec has udu_sei enabled.
+  av_frame_remove_side_data(frame.get(), AV_FRAME_DATA_SEI_UNREGISTERED);
+}
+
+void WriteEncoderSei(const AVCodecContext& context, ffmpeg::Packet& packet) {
+  const auto* opaque = packet->opaque_ref;
+  if (!opaque || av_buffer_get_opaque(opaque) != &encoder_sei_marker) return;
+  const auto& sei = *reinterpret_cast<const EncoderSei*>(opaque->data);
+  internal::WriteSei(packet, context, sei.messages);
+  auto* original =
+      sei.original_opaque ? av_buffer_ref(sei.original_opaque) : nullptr;
+  if (sei.original_opaque && !original) throw std::bad_alloc();
+  av_buffer_unref(&packet->opaque_ref);
+  packet->opaque_ref = original;
+}
 
 void ValidateTiming(const ffmpeg::Frame& frame) {
   if (frame->pts == AV_NOPTS_VALUE || frame->time_base.num <= 0 ||
@@ -275,7 +332,7 @@ void OpenCodec(AVCodecContext& context, ffmpeg::AvDictionary& options,
                bool measure_latency) {
 #if defined(AV_CODEC_FLAG_COPY_OPAQUE) && \
     defined(AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE)
-  if (measure_latency &&
+  if ((measure_latency || SupportsSei(context.codec_id)) &&
       (context.codec->capabilities & AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE)) {
     context.flags |= AV_CODEC_FLAG_COPY_OPAQUE;
   }
@@ -651,6 +708,7 @@ class AvEncoder::Impl final {
       if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return result;
       ffmpeg::FfmpegException::throwIfError(result, "avcodec_receive_packet");
       Latency(index).Complete(packet->opaque_ref);
+      if (index == kVideoIndex) WriteEncoderSei(context, packet);
       packet->stream_index = index;
       packet->time_base = context.time_base;
       MW_LOG_TRACE("streamer",
@@ -668,6 +726,7 @@ class AvEncoder::Impl final {
     if (context.codec_type == AVMEDIA_TYPE_VIDEO) {
       submitted->pict_type = AV_PICTURE_TYPE_NONE;
       submitted->pkt_dts = AV_NOPTS_VALUE;
+      AttachEncoderSei(context, submitted);
     }
 #ifdef AV_CODEC_FLAG_COPY_OPAQUE
     if (context.flags & AV_CODEC_FLAG_COPY_OPAQUE) {
