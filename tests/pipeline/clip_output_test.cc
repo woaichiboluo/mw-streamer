@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -243,6 +244,28 @@ TEST_CASE("ClipOutput maps delayed events to historical output GOPs",
   CheckClip(directory.File("history.mp4"), media);
 }
 
+TEST_CASE("ClipOutput shortens pre-roll to the first available keyframe",
+          "[clip][integration][history]") {
+  const Directory directory;
+  const auto media = Source();
+  ClipConfig config;
+  config.enabled = true;
+  SECTION("At the start of the stream") {}
+  SECTION("Requested pre-roll exceeds the cache duration") {
+    config.cache_duration = 3s;
+  }
+  ClipOutput output(config);
+  output.Start(media.streams);
+  output.SetGeneration(1);
+  Feed(output, media, 1);
+  auto request = Request(directory.File("short-preroll.mp4"));
+  request.time.pts = 10000;
+  request.before = 5s;
+  output.SubmitClip(request);
+  output.Stop();
+  CheckClip(request.path, media);
+}
+
 TEST_CASE("ClipOutput waits for the nearest source mapping",
           "[clip][integration][pending]") {
   const Directory directory;
@@ -264,6 +287,82 @@ TEST_CASE("ClipOutput waits for the nearest source mapping",
   output.Stop();
   CheckClip(directory.File("pending.mp4"), media);
   CHECK_FALSE(fs::exists(fs::u8path(directory.File("invalid.mp4"))));
+}
+
+TEST_CASE("ClipOutput writes both overlapping requests",
+          "[clip][integration][concurrency]") {
+  const Directory directory;
+  const auto media = Source();
+  ClipConfig config;
+  config.enabled = true;
+  ClipOutput output(config);
+  output.Start(media.streams);
+  output.SetGeneration(1);
+  auto first = Request(directory.File("first.mp4"));
+  first.event_id = "first";
+  auto second = Request(directory.File("second.mp4"));
+  second.event_id = "second";
+  second.time.pts = 10600;
+  output.SubmitClip(first);
+  output.SubmitClip(second);
+
+  Feed(output, media, 1);
+  output.Stop();
+  CheckClip(first.path, media);
+  CheckClip(second.path, media);
+}
+
+TEST_CASE("ClipOutput advances ready requests past an unresolved request",
+          "[clip][integration][concurrency]") {
+  const Directory directory;
+  const auto media = Source();
+  ClipConfig config;
+  config.enabled = true;
+  ClipOutput output(config);
+  output.Start(media.streams);
+  output.SetGeneration(1);
+  auto waiting = Request(directory.File("unresolved.mp4"));
+  waiting.event_id = "unresolved";
+  waiting.time.pts = 100000;
+  output.SubmitClip(waiting);
+  Feed(output, media, 1);
+
+  auto ready = Request(directory.File("ready.mp4"));
+  ready.event_id = "ready";
+  output.SubmitClip(ready);
+  // The first event is still ahead of all available source mappings.
+  const auto ready_path = fs::u8path(ready.path);
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!fs::exists(ready_path) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(5ms);
+  }
+  CHECK(fs::exists(ready_path));
+  output.Stop();
+  CheckClip(ready.path, media);
+  CHECK_FALSE(fs::exists(fs::u8path(waiting.path)));
+}
+
+TEST_CASE("ClipOutput continues writing after a failed file",
+          "[clip][integration][concurrency]") {
+  const Directory directory;
+  const auto media = Source();
+  ClipConfig config;
+  config.enabled = true;
+  ClipOutput output(config);
+  output.Start(media.streams);
+  output.SetGeneration(1);
+  auto failed = Request(directory.File("missing/failed.mp4"));
+  failed.event_id = "failed";
+  auto ready = Request(directory.File("ready.mp4"));
+  ready.event_id = "ready";
+  output.SubmitClip(failed);
+  output.SubmitClip(ready);
+  Feed(output, media, 1);
+  output.Stop();
+
+  CHECK_FALSE(fs::exists(fs::u8path(failed.path)));
+  CheckClip(ready.path, media);
 }
 
 TEST_CASE("ClipOutput rejects requests for an old input generation",

@@ -1,9 +1,11 @@
 #include "streamer/clip/clip_output.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -11,20 +13,23 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 extern "C" {
 #include <libavutil/mathematics.h>
 }
 
 #include "mw/log.h"
-#include "mw/streamer/recorder/recorder.h"
+#include "streamer/recorder/packet_file_writer.h"
 
 namespace mw::streamer::internal {
 namespace {
 
 constexpr AVRational kMicroseconds{1, 1000000};
+constexpr std::size_t kMaxOutstandingClips = 64;
 
 std::int64_t Microseconds(std::int64_t pts, AVRational time_base) {
   if (pts == AV_NOPTS_VALUE || time_base.num <= 0 || time_base.den <= 0)
@@ -155,6 +160,8 @@ class ClipOutput::Impl final {
       }
     }
     if (video_index_ == -1) throw std::invalid_argument("事件剪辑需要视频轨道");
+    if (video_index_ == audio_index_)
+      throw std::invalid_argument("事件剪辑轨道索引重复");
     ClearHistory();
     generation_ = 0;
     sequence_ = 0;
@@ -162,7 +169,7 @@ class ClipOutput::Impl final {
     running_ = true;
     stopping_ = false;
     try {
-      retirement_worker_ = std::thread([this] { Retire(); });
+      writer_ = std::thread([this] { WriteClips(); });
     } catch (...) {
       running_ = false;
       throw;
@@ -172,55 +179,29 @@ class ClipOutput::Impl final {
   }
 
   void Stop() noexcept {
-    std::shared_ptr<Recorder> unfinished;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (!running_ && !retirement_worker_.joinable()) return;
+      if (!running_ && !writer_.joinable()) return;
       running_ = false;
       stopping_ = true;
-      try {
-        Abort("直播停止，剪辑未完成");
-      } catch (const std::exception& error) {
-        MW_LOG_ERROR("streamer.clip", "剪辑模块停止失败: {}", error.what());
-        if (task_) {
-          unfinished = std::move(task_->recorder);
-          task_.reset();
-        }
-      } catch (...) {
-        MW_LOG_ERROR("streamer.clip", "剪辑模块停止失败: 未知异常");
-        if (task_) {
-          unfinished = std::move(task_->recorder);
-          task_.reset();
-        }
-      }
+      for (const auto& task : tasks_)
+        Abandon(task.request, "直播停止，素材未齐");
+      tasks_.clear();
       ClearHistory();
     }
-    retired_ready_.notify_one();
-    if (retirement_worker_.joinable()) retirement_worker_.join();
-    // Even allocation failure while queueing retirement must not leave a
-    // joinable worker or destroy a Recorder under the module's mutex.
-    if (unfinished) unfinished->Stop();
+    writer_ready_.notify_one();
+    if (writer_.joinable()) writer_.join();
   }
 
   void SetGeneration(std::uint64_t generation) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (generation == generation_) return;
-    const bool awaiting_mapping = task_ && !task_->event_us;
-    const auto event_us = awaiting_mapping
-                              ? NearestOutputTime(task_->source_us, true)
-                              : std::nullopt;
+    AdvanceTasks(true);
     mappings_.clear();
     trimmed_source_through_us_.reset();
     generation_ = generation;
     MW_LOG_DEBUG("streamer.clip", "剪辑输入映射切换代次: generation={}",
                  generation);
-    if (!awaiting_mapping) return;
-    if (!event_us) {
-      Abort("旧输入代次没有可用的事件时间映射");
-      return;
-    }
-    SetEventTime(*event_us);
-    AdvanceTask();
   }
 
   std::uint64_t generation() const noexcept {
@@ -237,12 +218,12 @@ class ClipOutput::Impl final {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_ || generation != generation_) return;
     mappings_[source_us] = output_us;
-    Resolve();
+    AdvanceTasks();
     TrimMappings();
   }
 
   void SubmitPacket(const ffmpeg::Packet& packet) {
-    if (!packet.get() || packet->size <= 0) return;
+    if (!packet.get() || !packet->data || packet->size <= 0) return;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_) return;
     const bool video = packet->stream_index == video_index_;
@@ -253,26 +234,22 @@ class ClipOutput::Impl final {
     if (packet->duration < 0) throw std::invalid_argument("剪辑编码包时长无效");
     const auto duration_us =
         av_rescale_q(packet->duration, base, kMicroseconds);
-    Cached packet_ref{
-        packet.Ref(),
-        pts_us,
-        dts_us,
-        duration_us,
-        PacketBytes(packet),
-        ++sequence_,
-        video && IsRandomAccess(packet, video_codec_, nal_length_size_)};
+    const bool random_access =
+        video && IsRandomAccess(packet, video_codec_, nal_length_size_);
+    if (video && videos_.empty() && !random_access) return;
+    auto cached =
+        std::make_shared<Cached>(packet.Ref(), pts_us, dts_us, duration_us,
+                                 ++sequence_, random_access, retained_bytes_);
     if (video) {
-      if (videos_.empty() && !packet_ref.random_access) return;
+      videos_.push_back(std::move(cached));
       latest_video_us_ = std::max(latest_video_us_.value_or(pts_us), pts_us);
-      cache_bytes_ += packet_ref.bytes;
-      videos_.push_back(std::move(packet_ref));
-      if (task_ && task_->recorder) WriteVideo(videos_.back());
+      if (random_access) latest_random_access_ = Boundary{sequence_, pts_us};
     } else {
+      audio_.push_back(std::move(cached));
       latest_audio_us_ = std::max(latest_audio_us_.value_or(pts_us), pts_us);
-      cache_bytes_ += packet_ref.bytes;
-      audio_.push_back(std::move(packet_ref));
     }
-    AdvanceTask();
+    if (RetainedBytes() > config_.max_cache_bytes) Trim();
+    AdvanceTasks();
     Trim();
   }
 
@@ -284,8 +261,12 @@ class ClipOutput::Impl final {
     if (request.event_id.empty() || request.path.empty() ||
         (before_us == 0 && after_us == 0))
       throw std::invalid_argument("剪辑事件 ID、路径或时间范围无效");
-    if (before_us > cache_duration_us_)
-      throw std::invalid_argument("剪辑前置时长超过缓存配置");
+    if (request.path.find('\0') != std::string::npos ||
+        request.path.find("://") != std::string::npos)
+      throw std::invalid_argument("剪辑需要本地文件路径");
+    const auto extension = std::filesystem::u8path(request.path).extension();
+    if (extension != ".mp4" && extension != ".m3u8")
+      throw std::invalid_argument("剪辑路径需要 .mp4 或 .m3u8 扩展名");
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_) {
       MW_LOG_ERROR("streamer.clip", "拒绝剪辑: event={} 剪辑模块未运行",
@@ -297,35 +278,39 @@ class ClipOutput::Impl final {
                    request.event_id);
       return;
     }
-    if (task_) {
-      MW_LOG_ERROR("streamer.clip", "拒绝剪辑: event={} 上一个任务尚未完成",
+    if (tasks_.size() + recordings_.size() + writing_ >= kMaxOutstandingClips) {
+      MW_LOG_ERROR("streamer.clip", "拒绝剪辑: event={} 待处理剪辑数量已达上限",
                    request.event_id);
       return;
     }
-    task_.emplace();
-    task_->request = request;
-    task_->source_us = source_us;
-    try {
-      AdvanceTask();
-    } catch (...) {
-      Abort("无法创建剪辑任务");
-      throw;
-    }
+    tasks_.emplace_back(request, source_us, before_us, after_us);
+    AdvanceTasks();
   }
 
   void Failed(const char* operation, const std::exception* error) noexcept {
     MW_LOG_ERROR("streamer.clip", "剪辑模块 {} 失败: {}", operation,
                  error ? error->what() : "未知异常");
-    try {
-      std::lock_guard<std::mutex> lock(mutex_);
-      Abort("剪辑处理失败");
-    } catch (...) {
-      // The enclosing API must never fail a live encoding callback.
-    }
   }
 
  private:
   struct Cached {
+    Cached(ffmpeg::Packet value, std::int64_t pts, std::int64_t dts,
+           std::int64_t duration, std::uint64_t number, bool keyframe,
+           std::atomic<std::size_t>& retained_bytes)
+        : packet(std::move(value)),
+          pts_us(pts),
+          dts_us(dts),
+          duration_us(duration),
+          bytes(PacketBytes(packet)),
+          sequence(number),
+          random_access(keyframe),
+          retained_bytes_(retained_bytes) {
+      retained_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    ~Cached() { retained_bytes_.fetch_sub(bytes, std::memory_order_relaxed); }
+    Cached(const Cached&) = delete;
+    Cached& operator=(const Cached&) = delete;
+
     ffmpeg::Packet packet;
     std::int64_t pts_us;
     std::int64_t dts_us;
@@ -333,50 +318,59 @@ class ClipOutput::Impl final {
     std::size_t bytes;
     std::uint64_t sequence;
     bool random_access;
+
+   private:
+    std::atomic<std::size_t>& retained_bytes_;
+  };
+  using PacketHistory = std::deque<std::shared_ptr<const Cached>>;
+  struct Boundary {
+    std::uint64_t sequence;
+    std::int64_t pts_us;
+  };
+  struct OutputRange {
+    std::int64_t start_us;
+    std::int64_t end_us;
   };
   struct Task {
+    Task(const ClipRequest& clip, std::int64_t source, std::int64_t before,
+         std::int64_t after)
+        : request(clip),
+          source_us(source),
+          before_us(before),
+          after_us(after) {}
+
     ClipRequest request;
-    std::int64_t source_us = 0;
-    std::optional<std::int64_t> event_us;
-    std::int64_t start_us = 0;
-    std::int64_t end_us = 0;
-    std::optional<std::int64_t> cut_us;
-    std::optional<std::int64_t> video_coverage_us;
-    std::uint64_t last_audio_sequence = 0;
-    std::shared_ptr<Recorder> recorder;
+    std::int64_t source_us;
+    std::int64_t before_us;
+    std::int64_t after_us;
+    std::optional<OutputRange> output;
+    std::optional<Boundary> cut;
+    std::uint64_t examined_keyframe = 0;
   };
-  struct Retired {
-    std::shared_ptr<Recorder> recorder;
+  struct Recording {
     std::string event_id;
     std::string path;
-    bool complete;
+    std::vector<std::shared_ptr<const Cached>> packets;
   };
 
   void ClearHistory() {
     videos_.clear();
     audio_.clear();
     mappings_.clear();
-    cache_bytes_ = 0;
     trimmed_source_through_us_.reset();
     latest_video_us_.reset();
     latest_audio_us_.reset();
+    latest_random_access_.reset();
+    cache_overflow_ = false;
   }
 
-  void Abort(const char* reason) {
-    if (!task_) return;
+  static void Abandon(const ClipRequest& request, std::string_view reason) {
     MW_LOG_ERROR("streamer.clip", "剪辑放弃: event={} path={} reason={}",
-                 task_->request.event_id, task_->request.path, reason);
-    RetireTask(false);
+                 request.event_id, request.path, reason);
   }
 
-  void RetireTask(bool complete) {
-    if (task_->recorder) {
-      task_->recorder->Drain();
-      retired_.push_back({std::move(task_->recorder), task_->request.event_id,
-                          task_->request.path, complete});
-      retired_ready_.notify_one();
-    }
-    task_.reset();
+  std::size_t RetainedBytes() const noexcept {
+    return retained_bytes_.load(std::memory_order_relaxed);
   }
 
   std::optional<std::int64_t> NearestOutputTime(
@@ -400,129 +394,109 @@ class ClipOutput::Impl final {
     return before <= after ? previous->second : next->second;
   }
 
-  void SetEventTime(std::int64_t output_us) {
-    task_->event_us = output_us;
-    task_->start_us = Add(output_us, -Duration(task_->request.before));
-    task_->end_us = Add(output_us, Duration(task_->request.after));
-  }
-
-  void AdvanceTask() {
-    Resolve();
-    FlushAudio();
-    FinishIfReady();
-  }
-
-  void Resolve() {
-    if (!task_ || task_->recorder) return;
-    if (!task_->event_us) {
-      if (trimmed_source_through_us_ &&
-          task_->source_us <= *trimmed_source_through_us_) {
-        Abort("事件来源时间的输出映射已被淘汰");
-        return;
-      }
-      const auto event_us = NearestOutputTime(task_->source_us, false);
-      if (!event_us) return;
-      SetEventTime(*event_us);
-    }
-    if (videos_.empty() || !latest_video_us_ ||
-        *latest_video_us_ < task_->start_us)
-      return;
-    if (videos_.front().pts_us > task_->start_us) {
-      Abort("事件前置历史不足或已被淘汰");
-      return;
-    }
-    const Cached* start = nullptr;
-    for (const auto& video : videos_) {
-      if (video.random_access && video.pts_us <= task_->start_us)
-        start = &video;
-    }
-    if (!start) return;
-    task_->start_us = start->pts_us;
-    auto recorder = std::make_shared<Recorder>();
-    recorder->SetOnError([id = task_->request.event_id,
-                          path =
-                              task_->request.path](std::exception_ptr error) {
+  void AdvanceTasks(bool generation_finished = false) {
+    for (auto it = tasks_.begin(); it != tasks_.end();) {
       try {
-        if (error) std::rethrow_exception(error);
-      } catch (const std::exception& failure) {
-        MW_LOG_ERROR("streamer.clip", "剪辑写盘失败: event={} path={} error={}",
-                     id, path, failure.what());
+        if (!AdvanceTask(*it, generation_finished)) {
+          ++it;
+          continue;
+        }
+      } catch (const std::exception& error) {
+        Abandon(it->request, error.what());
       } catch (...) {
-        MW_LOG_ERROR("streamer.clip", "剪辑写盘失败: event={} path={}", id,
-                     path);
+        Abandon(it->request, "未知剪辑处理错误");
       }
-    });
-    RecorderConfig config;
-    config.path = task_->request.path;
-    config.max_queue_bytes = config_.max_cache_bytes;
-    if (!recorder->Start(streams_, std::move(config)))
-      throw std::runtime_error("无法启动剪辑录像线程");
-    task_->recorder = std::move(recorder);
-    MW_LOG_INFO("streamer.clip", "剪辑开始: event={} path={}",
-                task_->request.event_id, task_->request.path);
-    // Video first establishes the shared presentation origin in Recorder.
-    // Per-track order is untouched; Recorder/FFmpeg interleave the tracks.
-    bool selected = false;
-    for (const auto& video : videos_) {
-      if (&video == start) selected = true;
-      if (selected && task_) WriteVideo(video);
+      it = tasks_.erase(it);
     }
   }
 
-  void WriteVideo(const Cached& video) {
-    if (!task_ || !task_->recorder || task_->cut_us) return;
-    // CRA random access discards leading pictures with earlier presentation
-    // times; retaining them would require references outside this clip.
-    if (video.pts_us < task_->start_us) return;
-    if (video.random_access && video.pts_us >= task_->end_us &&
-        video.pts_us > task_->start_us && task_->video_coverage_us &&
-        *task_->video_coverage_us >= task_->end_us) {
-      task_->cut_us = video.pts_us;
-      return;
-    }
-    if (!task_->recorder->TrySubmitPacket(video.packet)) {
-      Abort("剪辑录像队列拒绝视频包");
-      return;
-    }
-    // Open GOP leading pictures can follow the next CRA in decode order.
-    // Do not stop before that CRA unless already submitted pictures cover the
-    // requested end; otherwise retain its GOP rather than silently truncate.
-    const auto coverage = Add(video.pts_us, video.duration_us);
-    task_->video_coverage_us =
-        std::max(task_->video_coverage_us.value_or(coverage), coverage);
-  }
-
-  void FlushAudio() {
-    if (!task_ || !task_->recorder || audio_index_ == -1) return;
-    // Before the next random access point determines the final boundary, never
-    // release audio beyond the requested end. This also handles audio arriving
-    // ahead of video.
-    const auto safe_end = task_->cut_us.value_or(
-        std::min(task_->end_us, latest_video_us_.value_or(task_->start_us)));
-    for (const auto& audio : audio_) {
-      if (audio.sequence <= task_->last_audio_sequence) continue;
-      if (audio.pts_us >= safe_end) break;
-      task_->last_audio_sequence = audio.sequence;
-      if (audio.pts_us < task_->start_us) continue;
-      if (!task_->recorder->TrySubmitPacket(audio.packet)) {
-        Abort("剪辑录像队列拒绝音频包");
-        return;
+  bool AdvanceTask(Task& task, bool generation_finished) {
+    if (!task.output) {
+      if (trimmed_source_through_us_ &&
+          task.source_us <= *trimmed_source_through_us_)
+        throw std::runtime_error("事件来源时间的输出映射已被淘汰");
+      const auto event_us =
+          NearestOutputTime(task.source_us, generation_finished);
+      if (!event_us) {
+        if (generation_finished)
+          throw std::runtime_error("旧输入代次没有可用的事件时间映射");
+        return false;
       }
+      task.output = OutputRange{Add(*event_us, -task.before_us),
+                                Add(*event_us, task.after_us)};
     }
-  }
 
-  void FinishIfReady() {
-    if (!task_ || !task_->recorder) return;
-    const auto status = task_->recorder->status();
-    if (status.state == RecorderState::kFailed || status.dropped_packets != 0) {
-      Abort("剪辑录像失败");
-      return;
+    const auto& range = *task.output;
+    if (videos_.empty()) return false;
+    if (videos_.front()->pts_us >= range.end_us)
+      throw std::runtime_error("剪辑区间内没有可用的关键帧");
+    if (!task.cut) {
+      if (!latest_random_access_ ||
+          latest_random_access_->pts_us < range.end_us ||
+          task.examined_keyframe == latest_random_access_->sequence)
+        return false;
+      task.examined_keyframe = latest_random_access_->sequence;
+      task.cut = FindCut(range);
+      if (!task.cut) return false;
     }
-    if (!task_->cut_us) return;
     if (audio_index_ != -1 &&
-        (!latest_audio_us_ || *latest_audio_us_ < *task_->cut_us))
-      return;
-    RetireTask(true);
+        (!latest_audio_us_ || *latest_audio_us_ < task.cut->pts_us))
+      return false;
+
+    QueueRecording(task);
+    return true;
+  }
+
+  PacketHistory::const_iterator StartPacket(std::int64_t requested_us) const {
+    // The cache starts at a random access point. Use it when the requested
+    // pre-roll starts before the retained video.
+    auto start = videos_.begin();
+    for (auto it = start; it != videos_.end(); ++it) {
+      if ((*it)->random_access && (*it)->pts_us <= requested_us) start = it;
+    }
+    return start;
+  }
+
+  std::optional<Boundary> FindCut(const OutputRange& range) const {
+    const auto start = StartPacket(range.start_us);
+    const auto start_us = (*start)->pts_us;
+    auto coverage = start_us;
+    for (auto it = start; it != videos_.end(); ++it) {
+      const auto& video = **it;
+      // A CRA can be followed in decode order by leading pictures that
+      // precede it in presentation order. Keep its GOP if coverage needs them.
+      if (it != start && video.random_access && video.pts_us >= range.end_us &&
+          coverage >= range.end_us) {
+        return Boundary{video.sequence, video.pts_us};
+      }
+      if (video.pts_us >= start_us)
+        coverage = std::max(coverage, Add(video.pts_us, video.duration_us));
+    }
+    return std::nullopt;
+  }
+
+  void QueueRecording(const Task& task) {
+    const auto start = StartPacket(task.output->start_us);
+    const auto start_us = (*start)->pts_us;
+    const auto cut = std::lower_bound(start, videos_.cend(), task.cut->sequence,
+                                      [](const auto& packet, auto sequence) {
+                                        return packet->sequence < sequence;
+                                      });
+    if (cut == start || cut == videos_.cend() ||
+        (*cut)->sequence != task.cut->sequence)
+      throw std::runtime_error("剪辑视频区间已被淘汰");
+
+    Recording recording{task.request.event_id, task.request.path, {}};
+    for (auto it = start; it != cut; ++it) {
+      // Starting at a CRA excludes leading pictures that depend on older GOPs.
+      if ((*it)->pts_us >= start_us) recording.packets.push_back(*it);
+    }
+    for (const auto& audio : audio_) {
+      if (audio->pts_us >= task.cut->pts_us) break;
+      if (audio->pts_us >= start_us) recording.packets.push_back(audio);
+    }
+    recordings_.push_back(std::move(recording));
+    writer_ready_.notify_one();
   }
 
   void TrimMappings() {
@@ -534,7 +508,7 @@ class ClipOutput::Impl final {
                          });
     const auto cutoff = videos_.empty()
                             ? Add(latest->second, -cache_duration_us_)
-                            : videos_.front().pts_us;
+                            : videos_.front()->pts_us;
     for (auto it = mappings_.begin(); it != mappings_.end();) {
       if (it->second < cutoff) {
         trimmed_source_through_us_ =
@@ -550,65 +524,76 @@ class ClipOutput::Impl final {
     while (!videos_.empty()) {
       const auto next =
           std::find_if(std::next(videos_.begin()), videos_.end(),
-                       [](const Cached& item) { return item.random_access; });
+                       [](const auto& item) { return item->random_access; });
       if (next == videos_.end()) break;
-      if (cache_bytes_ <= config_.max_cache_bytes &&
-          Add(next->pts_us, cache_duration_us_) >
-              latest_video_us_.value_or(next->pts_us))
+      if (RetainedBytes() <= config_.max_cache_bytes &&
+          Add((*next)->pts_us, cache_duration_us_) >
+              latest_video_us_.value_or((*next)->pts_us))
         break;
-      const auto next_sequence = next->sequence;
-      while (!videos_.empty() && videos_.front().sequence < next_sequence) {
-        cache_bytes_ -= videos_.front().bytes;
-        videos_.pop_front();
-      }
+      const auto next_sequence = (*next)->sequence;
+      while (videos_.front()->sequence < next_sequence) videos_.pop_front();
+      TrimAudio();
     }
-    if (!videos_.empty()) {
-      while (!audio_.empty() &&
-             audio_.front().pts_us < videos_.front().pts_us) {
-        cache_bytes_ -= audio_.front().bytes;
-        audio_.pop_front();
-      }
-    }
-    if (cache_bytes_ > config_.max_cache_bytes) {
-      MW_LOG_WARNING("streamer.clip",
-                     "剪辑缓存达到字节上限，等待下一个随机访问点");
+    TrimAudio();
+    if (RetainedBytes() > config_.max_cache_bytes) {
+      if (!cache_overflow_)
+        MW_LOG_WARNING("streamer.clip",
+                       "剪辑缓存达到字节上限，等待下一个随机访问点");
+      cache_overflow_ = true;
       videos_.clear();
       audio_.clear();
-      cache_bytes_ = 0;
-      Abort("剪辑缓存字节上限不足");
+      latest_random_access_.reset();
+      latest_video_us_.reset();
+      latest_audio_us_.reset();
+    } else if (!videos_.empty()) {
+      cache_overflow_ = false;
     }
     TrimMappings();
   }
 
-  void Retire() noexcept {
+  void TrimAudio() {
+    if (videos_.empty()) return;
+    while (!audio_.empty() && audio_.front()->pts_us < videos_.front()->pts_us)
+      audio_.pop_front();
+  }
+
+  void WriteClips() noexcept {
     for (;;) {
-      Retired recording;
+      Recording recording;
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        retired_ready_.wait(lock,
-                            [&] { return stopping_ || !retired_.empty(); });
-        if (retired_.empty()) return;
-        recording = std::move(retired_.front());
-        retired_.pop_front();
+        writer_ready_.wait(lock,
+                           [&] { return stopping_ || !recordings_.empty(); });
+        if (recordings_.empty()) return;
+        recording = std::move(recordings_.front());
+        recordings_.pop_front();
+        writing_ = true;
       }
       try {
-        recording.recorder->Stop();
-        const auto status = recording.recorder->status();
-        if (status.state == RecorderState::kFailed ||
-            status.dropped_packets != 0) {
-          MW_LOG_ERROR("streamer.clip",
-                       "剪辑保存失败: event={} path={} error={}",
-                       recording.event_id, recording.path, status.error);
-        } else if (recording.complete) {
-          MW_LOG_INFO("streamer.clip", "剪辑完成: event={} path={}",
-                      recording.event_id, recording.path);
-        }
+        // Keep the starting video packet first to establish the shared origin,
+        // then interleave by DTS while preserving each track's decode order.
+        std::stable_sort(std::next(recording.packets.begin()),
+                         recording.packets.end(),
+                         [](const auto& left, const auto& right) {
+                           return left->dts_us < right->dts_us;
+                         });
+        PacketFileWriter writer(streams_, recording.path);
+        for (const auto& entry : recording.packets)
+          writer.Write(entry->packet.Ref());
+        writer.Finish();
+        MW_LOG_INFO("streamer.clip", "剪辑完成: event={} path={}",
+                    recording.event_id, recording.path);
       } catch (const std::exception& error) {
-        MW_LOG_ERROR("streamer.clip", "剪辑收尾失败: event={} error={}",
-                     recording.event_id, error.what());
+        MW_LOG_ERROR("streamer.clip", "剪辑写盘失败: event={} path={} error={}",
+                     recording.event_id, recording.path, error.what());
       } catch (...) {
-        MW_LOG_ERROR("streamer.clip", "剪辑收尾失败: event={} 未知异常",
-                     recording.event_id);
+        MW_LOG_ERROR("streamer.clip", "剪辑写盘失败: event={} path={} 未知异常",
+                     recording.event_id, recording.path);
+      }
+      recording.packets.clear();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        writing_ = false;
       }
     }
   }
@@ -616,10 +601,12 @@ class ClipOutput::Impl final {
   ClipConfig config_;
   std::int64_t cache_duration_us_ = 0;
   mutable std::mutex mutex_;
-  std::condition_variable retired_ready_;
-  std::thread retirement_worker_;
+  std::condition_variable writer_ready_;
+  std::thread writer_;
   bool running_ = false;
   bool stopping_ = false;
+  bool writing_ = false;
+  bool cache_overflow_ = false;
   std::uint64_t generation_ = 0;
   std::vector<ffmpeg::StreamInfo> streams_;
   int video_index_ = -1;
@@ -631,13 +618,15 @@ class ClipOutput::Impl final {
   std::optional<std::int64_t> trimmed_source_through_us_;
   std::optional<std::int64_t> latest_video_us_;
   std::optional<std::int64_t> latest_audio_us_;
+  std::optional<Boundary> latest_random_access_;
   std::map<std::int64_t, std::int64_t> mappings_;
-  std::deque<Cached> videos_;
-  std::deque<Cached> audio_;
-  std::size_t cache_bytes_ = 0;
+  // A packet is charged once for its lifetime in history or any recording.
+  std::atomic<std::size_t> retained_bytes_{0};
+  PacketHistory videos_;
+  PacketHistory audio_;
   std::uint64_t sequence_ = 0;
-  std::optional<Task> task_;
-  std::deque<Retired> retired_;
+  std::deque<Task> tasks_;
+  std::deque<Recording> recordings_;
 };
 
 ClipOutput::ClipOutput(ClipConfig config)
