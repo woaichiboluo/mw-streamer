@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <new>
 #include <optional>
@@ -16,6 +17,7 @@
 extern "C" {
 #include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
+#include <libavutil/dict.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
@@ -48,7 +50,8 @@ struct BitstreamFilterDeleter {
 class PacketFileWriter final {
  public:
   PacketFileWriter(const std::vector<ffmpeg::StreamInfo>& streams,
-                   const std::string& path, bool normalize_timestamps = true)
+                   const std::string& path, bool normalize_timestamps = true,
+                   const std::map<std::string, std::string>& hls_metadata = {})
       : streams_(streams), normalize_timestamps_(normalize_timestamps) {
     const auto local_path = std::filesystem::u8path(path);
     const bool hls = local_path.extension() == ".m3u8";
@@ -83,11 +86,19 @@ class PacketFileWriter final {
       // The recorder already subtracts the presentation origin. In particular,
       // a negative first video DTS due to B frames must not shift it again.
       context_->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
-      options.Set("hls_playlist_type", "vod");
+      for (const auto& [key, value] : hls_metadata) {
+        FfmpegException::throwIfError(
+            av_dict_set(&context_->metadata, key.c_str(), value.c_str(), 0),
+            "设置 HLS 初始化元数据");
+      }
+      options.Set("hls_playlist_type", hls_metadata.empty() ? "vod" : "event");
       options.Set("hls_segment_type", "fmp4");
       options.Set("hls_time", "1");
       options.Set("hls_segment_options",
-                  "movflags=+delay_moov:movie_timescale=1000000");
+                  hls_metadata.empty()
+                      ? "movflags=+delay_moov:movie_timescale=1000000"
+                      : "movflags=+delay_moov+use_metadata_tags:movie_"
+                        "timescale=1000000");
       options.Set("hls_fmp4_init_filename",
                   local_path.stem().u8string() + "_init.mp4");
       auto segment = output_url.substr(0, output_url.size() - 5);

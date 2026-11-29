@@ -21,6 +21,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/dict.h>
 #include <libavutil/mem.h>
 }
 
@@ -333,6 +334,62 @@ TEST_CASE("Recorder writes independently decodable fragmented MP4",
   CHECK_FALSE(recorder.timestamp_mapping());
   recorder.Stop();
   CHECK_FALSE(recorder.timestamp_mapping());
+}
+
+TEST_CASE("Recorder writes HLS initialization metadata while recording",
+          "[recorder][integration][hls]") {
+  const Media media(true, true, "h265_aac.mp4");
+  const OutputDirectory output;
+  const auto path = output.File("input.m3u8");
+  Recorder recorder;
+  RecorderConfig config{path};
+  config.hls_init_metadata = {{"manifest", "manifest.fb"},
+                              {"events", "events.fb"}};
+  REQUIRE(recorder.Start(media.streams, config));
+  for (const auto& packet : media.packets) {
+    REQUIRE(recorder.TrySubmitPacket(packet));
+  }
+  const auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (!fs::exists(fs::u8path(path)) &&
+         recorder.status().state == RecorderState::kRunning &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(2ms);
+  }
+  INFO(recorder.status().error);
+  REQUIRE(fs::exists(fs::u8path(path)));
+  const auto read_playlist = [](const std::string& filename) {
+    std::ifstream input(fs::u8path(filename));
+    REQUIRE(input);
+    return std::string(std::istreambuf_iterator<char>(input),
+                       std::istreambuf_iterator<char>());
+  };
+  const auto live_playlist = read_playlist(path);
+  CHECK(live_playlist.find("#EXT-X-MAP:URI=\"input_init.mp4\"") !=
+        std::string::npos);
+  CHECK(live_playlist.find("#EXT-X-PLAYLIST-TYPE:EVENT") != std::string::npos);
+  CHECK(live_playlist.find("#EXT-X-ENDLIST") == std::string::npos);
+  CHECK(live_playlist.find("#EXT-X-STREAM-INF") == std::string::npos);
+  CHECK_FALSE(fs::exists(fs::u8path(output.File("input_media.m3u8"))));
+  const auto init = OpenMedia(output.File("input_init.mp4"));
+  for (const auto& [key, value] : config.hls_init_metadata) {
+    const auto* entry = av_dict_get(init->metadata, key.c_str(), nullptr, 0);
+    REQUIRE(entry);
+    CHECK(entry->value == value);
+  }
+
+  recorder.Stop();
+  INFO(recorder.status().error);
+  REQUIRE(recorder.status().state == RecorderState::kStopped);
+  CHECK(read_playlist(path).find("#EXT-X-ENDLIST") != std::string::npos);
+  const auto mapping = recorder.timestamp_mapping();
+  REQUIRE(mapping);
+  CheckRecording(path, media, &*mapping);
+
+  config.path = output.File("invalid.mp4");
+  CHECK_THROWS_AS(recorder.Start(media.streams, config), std::invalid_argument);
+  config.path = path;
+  config.hls_init_metadata["events"] = std::string("events\0.fb", 10);
+  CHECK_THROWS_AS(recorder.Start(media.streams, config), std::invalid_argument);
 }
 
 TEST_CASE("Recorder packages H265 and per-frame SEI into HLS VOD",

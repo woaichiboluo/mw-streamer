@@ -28,6 +28,15 @@ void Validate(const std::vector<ffmpeg::StreamInfo>& streams,
   if (extension != ".mp4" && extension != ".m3u8") {
     throw std::invalid_argument("Recorder 路径需要 .mp4 或 .m3u8 扩展名");
   }
+  if (!config.hls_init_metadata.empty() && extension != ".m3u8") {
+    throw std::invalid_argument("Recorder 的 HLS 初始化元数据需要 .m3u8 路径");
+  }
+  for (const auto& [key, value] : config.hls_init_metadata) {
+    if (key.empty() || key.find('\0') != std::string::npos ||
+        value.find('\0') != std::string::npos) {
+      throw std::invalid_argument("Recorder 的 HLS 初始化元数据无效");
+    }
+  }
   if (streams.empty() || streams.size() > 2)
     throw std::invalid_argument("Recorder 需要一至两条音视频轨道");
   bool video = false;
@@ -165,7 +174,8 @@ class Recorder::Impl final {
  private:
   void Run() noexcept {
     try {
-      internal::PacketFileWriter writer(streams_, config_.path);
+      internal::PacketFileWriter writer(streams_, config_.path, true,
+                                        config_.hls_init_metadata);
       MW_LOG_INFO("streamer", "Recorder 开始录像: instance={} path={}",
                   static_cast<const void*>(this), config_.path);
       for (;;) {

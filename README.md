@@ -51,6 +51,9 @@ writer 等所有启用轨道首帧到齐后，自动取最早的来源呈现时�
 `Recorder` 接收已编码的 H.264/H.265 视频包和 AAC 音频包。输出路径为
 `.mp4` 时写入 fragmented MP4，为 `.m3u8` 时写入带 fMP4 分片的 HLS VOD。
 HLS 目标分片时长为 1 秒，视频按源关键帧切片。调用 `Stop()` 等待已提交的包写完，并完成播放列表。
+设置 `RecorderConfig::hls_init_metadata` 可让 FFmpeg 在 fMP4 初始化段写入 `mdta` 文本，
+例如 `{{"manifest", "manifest.fb"}, {"events", "events.fb"}}`。FFmpeg 通过单份 M3U8 的
+`EXT-X-MAP` 引用初始化段，录制期间持续更新 EVENT 播放列表。调用方可以独立更新这些 URI 指向的文件。
 
 `RemuxPipeline` 默认立即交付输入编码包，不按播放时钟等待。实时流录制不再额外
 节流；本地文件或网络点播文件的转封装按可处理的速度完成，媒体时间戳和播放时长

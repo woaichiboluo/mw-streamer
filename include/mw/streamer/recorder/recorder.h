@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -17,12 +18,15 @@
 namespace mw::streamer {
 
 struct RecorderConfig {
-  // Local .mp4 (fragmented MP4) or .m3u8 (HLS VOD with fMP4 segments).
+  // Local .mp4 (fragmented MP4) or .m3u8 (HLS with fMP4 segments).
   // The parent directory must exist. Generated files replace matching names.
   std::string path;
   // Accounts for queued packet headers, payloads and side data. Excludes the
   // packet being written and FFmpeg's internal muxing/IO buffers.
   std::size_t max_queue_bytes = 64 * 1024 * 1024;
+  // For .m3u8 only. Nonempty entries are written as UTF-8 mdta tags in the
+  // fMP4 initialization segment. The media playlist is published as EVENT.
+  std::map<std::string, std::string> hls_init_metadata;
 };
 
 enum class RecorderState { kStopped, kRunning, kStopping, kFailed };
