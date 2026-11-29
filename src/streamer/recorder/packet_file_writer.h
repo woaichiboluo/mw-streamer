@@ -93,7 +93,7 @@ class PacketFileWriter final {
       }
       options.Set("hls_playlist_type", hls_metadata.empty() ? "vod" : "event");
       options.Set("hls_segment_type", "fmp4");
-      options.Set("hls_time", "1");
+      options.Set("hls_time", "5");
       options.Set("hls_segment_options",
                   hls_metadata.empty()
                       ? "movflags=+delay_moov:movie_timescale=1000000"

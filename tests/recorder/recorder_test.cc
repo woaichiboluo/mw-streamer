@@ -338,7 +338,7 @@ TEST_CASE("Recorder writes independently decodable fragmented MP4",
 
 TEST_CASE("Recorder writes HLS initialization metadata while recording",
           "[recorder][integration][hls]") {
-  const Media media(true, true, "h265_aac.mp4");
+  const Media media(true, true, "seek_h264_aac.mp4");
   const OutputDirectory output;
   const auto path = output.File("input.m3u8");
   Recorder recorder;
@@ -364,6 +364,7 @@ TEST_CASE("Recorder writes HLS initialization metadata while recording",
                        std::istreambuf_iterator<char>());
   };
   const auto live_playlist = read_playlist(path);
+  CHECK(live_playlist.find("#EXT-X-TARGETDURATION:5\n") != std::string::npos);
   CHECK(live_playlist.find("#EXT-X-MAP:URI=\"input_init.mp4\"") !=
         std::string::npos);
   CHECK(live_playlist.find("#EXT-X-PLAYLIST-TYPE:EVENT") != std::string::npos);
@@ -439,7 +440,7 @@ TEST_CASE("Recorder packages H265 and per-frame SEI into HLS VOD",
   CHECK(playlist.find("#EXT-X-PLAYLIST-TYPE:VOD") != std::string::npos);
   CHECK(playlist.find("#EXT-X-ENDLIST") != std::string::npos);
   CHECK(playlist.find("URI=\"record_init.mp4\"") != std::string::npos);
-  CHECK(playlist.find("record_00001.m4s") != std::string::npos);
+  CHECK(playlist.find("record_00001.m4s") == std::string::npos);
 
   const auto input = OpenMedia(path);
   const auto video =
