@@ -232,7 +232,10 @@ TEST_CASE("Writer 保存全部视频帧并保留缺口与编码重排",
   config.video_options["preset"] = "medium";
   config.video_options["x264-params"] =
       "b-adapt=0:rc-lookahead=5:sync-lookahead=0";
-  writer.Open(directory.File(), config);
+  auto path = directory.File();
+  SECTION("MP4") {}
+  SECTION("HLS") { path = directory.File("result.m3u8"); }
+  writer.Open(path, config);
   CHECK_FALSE(writer.source_start_time());
   std::vector<double> expected;
   for (int index = 0; index < 12; ++index) {
@@ -255,7 +258,7 @@ TEST_CASE("Writer 保存全部视频帧并保留缺口与编码重排",
         0);
   REQUIRE_NOTHROW(writer.Finish());
   CHECK_NOTHROW(writer.Finish());
-  const auto decoded = DecodeFile(directory.File());
+  const auto decoded = DecodeFile(path);
   REQUIRE(decoded.video_times.size() == expected.size());
   CHECK(decoded.reordered);
   for (std::size_t index = 0; index < expected.size(); ++index)
@@ -268,7 +271,10 @@ TEST_CASE("Writer 首帧到达顺序不改变音画偏移并转换解码音频",
   OutputDirectory directory;
   ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
   Writer writer(cpu);
-  writer.Open(directory.File(), Config(true));
+  auto path = directory.File();
+  SECTION("MP4") {}
+  SECTION("HLS") { path = directory.File("result.m3u8"); }
+  writer.Open(path, Config(true));
   // Audio arrives first and can exceed the encoder queue's three-frame size
   // before the video origin is known. A serial caller must still make progress.
   for (int index = 0; index < 4; ++index) {
@@ -292,7 +298,7 @@ TEST_CASE("Writer 首帧到达顺序不改变音画偏移并转换解码音频",
   CHECK(av_compare_ts(origin->pts, origin->time_base, 100, AVRational{1, 1}) ==
         0);
   writer.Finish();
-  const auto decoded = DecodeFile(directory.File());
+  const auto decoded = DecodeFile(path);
   REQUIRE(decoded.video_times.size() == 12);
   CHECK(std::abs(decoded.video_times.front()) < 0.0001);
   CHECK(decoded.audio_sample_rate == 48000);

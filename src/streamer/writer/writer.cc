@@ -67,10 +67,11 @@ class Writer::Impl final {
     try {
       CheckFailure();
       const std::string owned_path(path);
+      const auto extension = std::filesystem::u8path(owned_path).extension();
       if (path.empty() || path.find('\0') != std::string_view::npos ||
           path.find("://") != std::string_view::npos ||
-          std::filesystem::u8path(owned_path).extension() != ".mp4")
-        throw std::invalid_argument("Writer 需要本地 .mp4 文件路径");
+          (extension != ".mp4" && extension != ".m3u8"))
+        throw std::invalid_argument("Writer 需要本地 .mp4 或 .m3u8 文件路径");
       enabled_ = {config.video_pixel_format != AV_PIX_FMT_NONE,
                   config.audio_sample_format != AV_SAMPLE_FMT_NONE};
       if (!encoder_.Start(config)) {

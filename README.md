@@ -19,7 +19,7 @@
 
 ## 离线视频写入
 
-`mw::streamer::Writer` 是独立的本地 MP4 写入组件，不会自动接入
+`mw::streamer::Writer` 是独立的本地 MP4 或 HLS 写入组件，不会自动接入
 `OfflinePipeline`。先初始化 SDK，再以管线使用的同一个 `HwDeviceContext`
 构造 writer；依次调用 `Open(path, AvEncoderConfig)`、`WriteVideo(frame)` /
 `WriteAudio(frame)`，业务缓存全部输出后显式调用 `Finish()`。
@@ -34,7 +34,8 @@
 编码 FPS 显式配置，writer 不缩放、不做帧率转换；来源帧的时间缺口保留。音频可
 直接提交解码后的采样格式、采样率和声道布局，由现有 `AudioResampler` 转换到编码
 目标。CPU/CUDA 视频复用编码器的设备与帧布局校验，调用线程无需预先绑定 CUDA
-context。路径必须是本地 `.mp4`，父目录已存在，已有文件会覆盖；输出使用 fMP4。
+context。路径可以是本地 `.mp4` 或 `.m3u8`，父目录须已存在，同名输出会覆盖。
+`.mp4` 写入单个 fMP4 文件，`.m3u8` 写入带 fMP4 分片的 HLS 点播列表。
 
 输入帧、共享像素和音频样本只读，每轨必须有有效且严格递增的来源 PTS/time_base。
 writer 等所有启用轨道首帧到齐后，自动取最早的来源呈现时间作为共同起点；编码包

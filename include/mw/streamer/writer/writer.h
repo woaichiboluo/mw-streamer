@@ -18,7 +18,7 @@ struct WriterSourceTime {
   AVRational time_base;
 };
 
-// Standalone local MP4 writer. Requires Init and an explicitly shared device.
+// Standalone local MP4 or HLS writer. Requires Init and a shared device.
 // Serialize Open/Write/Finish/destruction; RequestStop and source_start_time
 // may run concurrently. The writer adds no worker: it reuses AvEncoder's
 // workers and synchronously muxes their packets under one lock. Writes wait
@@ -32,7 +32,8 @@ class MW_STREAMER_API Writer final {
   Writer(const Writer&) = delete;
   Writer& operator=(const Writer&) = delete;
 
-  // Single-use session. Local .mp4 path, overwritten; parent must exist.
+  // Single-use session. Local .mp4 or .m3u8 path; parent must exist and
+  // matching output names are overwritten. HLS uses fMP4 segments.
   // NONE disables an input track, as in AvEncoderConfig. Video dimensions and
   // FPS must be explicit. No resize/FPS conversion, realtime pacing, timeline
   // repair or silence generation. Audio is converted to the configured target.
@@ -51,7 +52,7 @@ class MW_STREAMER_API Writer final {
   void WriteVideo(const ffmpeg::Frame& frame);
   void WriteAudio(const ffmpeg::Frame& frame);
   // Caller must submit business-buffered frames first. Requires a frame from
-  // every enabled track, then drains resampling, codecs and MP4 in that order.
+  // every enabled track, then drains resampling, codecs and the file muxer.
   // Successful repeated Finish is a no-op. Cancellation/missing tracks and
   // encoding/IO failures throw; partial files are retained for diagnosis.
   void Finish();
