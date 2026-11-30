@@ -84,7 +84,8 @@ class Writer::Impl final {
         audio.sample_rate = config.audio_sample_rate;
         audio.sample_format = config.audio_sample_format;
         audio.channel_layout = config.audio_channel_layout;
-        audio_ = std::make_unique<AudioResampler>(audio);
+        audio_ = std::make_unique<AudioResampler>(
+            audio, AudioResampler::TimestampMode::kCompensate);
       }
       file_ = std::make_unique<internal::PacketFileWriter>(streams_, owned_path,
                                                            false);

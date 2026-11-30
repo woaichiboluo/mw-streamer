@@ -35,8 +35,9 @@ class MW_STREAMER_API Writer final {
   // Single-use session. Local .mp4 or .m3u8 path; parent must exist and
   // matching output names are overwritten. HLS uses fMP4 segments.
   // NONE disables an input track, as in AvEncoderConfig. Video dimensions and
-  // FPS must be explicit. No resize/FPS conversion, realtime pacing, timeline
-  // repair or silence generation. Audio is converted to the configured target.
+  // FPS must be explicit. No resize, FPS conversion or realtime pacing.
+  // Audio conversion aligns samples to the source timeline and can trim
+  // overlapping samples or fill gaps with silence before encoding.
   // Parameters/layout are copied during this call. Failures throw.
   void Open(std::string_view path, const AvEncoderConfig& config);
   // Accept immutable decoded/processed frames with valid source PTS/time_base.
@@ -46,8 +47,8 @@ class MW_STREAMER_API Writer final {
   // source presentation time of the enabled tracks becomes the common origin.
   // Until all first frames arrive, compressed packets are buffered (not raw
   // images); this startup storage grows with the initial track imbalance.
-  // Never waits for a future call on the other track. Source headers/buffers,
-  // gaps, relative offsets, codec reorder delay and padding are preserved.
+  // Never waits for a future call on the other track. Preserves source headers
+  // and buffers, video gaps, relative offsets, codec reorder delay and padding.
   // A processing/IO failure is terminal and rethrown by later writes/Finish.
   void WriteVideo(const ffmpeg::Frame& frame);
   void WriteAudio(const ffmpeg::Frame& frame);

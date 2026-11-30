@@ -27,16 +27,20 @@ struct AudioResamplerConfig {
   int output_samples_per_frame = 0;
 };
 
-// Pull-driven audio conversion before Syncer. No worker, wall clock, gap
-// filling or async timestamp compensation. Fixed-size tails may be padded.
+// Pull-driven audio conversion. No worker or wall clock. Fixed-size tails may
+// be padded. Audio timestamp compensation is disabled by default.
 // Copies input references into a bounded queue; conversion and delay draining
 // happen in TryReadFrame(). One producer and one reader may run concurrently;
 // finish calls before destruction.
 class MW_STREAMER_API AudioResampler final {
  public:
+  enum class TimestampMode { kPreserve, kCompensate };
+
   // Invalid audio target/capacity throws synchronously. Capacity counts queued
   // inputs including EOF; there is no separate output queue.
   explicit AudioResampler(AudioResamplerConfig config = {});
+  // kCompensate uses libswresample to align samples to the source timestamps.
+  AudioResampler(AudioResamplerConfig config, TimestampMode timestamp_mode);
   ~AudioResampler();
   AudioResampler(const AudioResampler&) = delete;
   AudioResampler& operator=(const AudioResampler&) = delete;
@@ -51,7 +55,8 @@ class MW_STREAMER_API AudioResampler final {
   bool TryPushFrame(const AvDecoderReadResult& input);
   // Returns at most one frame or EOF, or kNull when no output is available.
   // Output uses 1/target_sample_rate, duration=nb_samples and delay-compensated
-  // source PTS. Input PTS jumps remain visible; this is not a synchronizer.
+  // source PTS. kPreserve keeps source PTS jumps visible. kCompensate can
+  // insert silence or drop overlapping samples before emitting the frame.
   // Format/stream changes drain the old converter before processing
   // the new input. EOF drains all delayed samples first, then forwards the
   // source end_pts in the target time base. With output_samples_per_frame > 0,

@@ -105,18 +105,18 @@ ffmpeg::Frame VideoFrame(std::int64_t pts, int width = 64, int height = 64) {
   return frame;
 }
 
-ffmpeg::Frame AudioFrame(std::int64_t pts) {
+ffmpeg::Frame AudioFrame(std::int64_t pts, int samples_per_frame = 441) {
   // A decoded format different from the writer's 48 kHz planar stereo target.
   ffmpeg::Frame frame;
   frame->format = AV_SAMPLE_FMT_S16;
   frame->sample_rate = 44100;
-  frame->nb_samples = 441;
+  frame->nb_samples = samples_per_frame;
   av_channel_layout_default(&frame->ch_layout, 1);
   frame->pts = pts;
   frame->pkt_dts = pts;
   frame->best_effort_timestamp = pts;
   frame->time_base = {1, 44100};
-  frame->duration = 441;
+  frame->duration = samples_per_frame;
   ffmpeg::FfmpegException::throwIfError(av_frame_get_buffer(frame.get(), 0),
                                         "分配 writer 音频测试帧");
   auto* samples = reinterpret_cast<std::int16_t*>(frame->data[0]);
@@ -133,6 +133,7 @@ struct FormatCloser {
 struct DecodedFile {
   std::vector<double> video_times;
   std::vector<double> video_packet_pts;
+  std::vector<std::int64_t> audio_packet_dts;
   bool reordered = false;
   int audio_sample_rate = 0;
   int audio_channels = 0;
@@ -203,6 +204,9 @@ DecodedFile DecodeFile(const std::string& path) {
       output.video_packet_pts.push_back(static_cast<double>(packet->pts) *
                                         av_q2d(raw->streams[index]->time_base));
       output.reordered = output.reordered || packet->pts != packet->dts;
+    } else if (raw->streams[index]->codecpar->codec_type ==
+               AVMEDIA_TYPE_AUDIO) {
+      output.audio_packet_dts.push_back(packet->dts);
     }
     ffmpeg::FfmpegException::throwIfError(
         avcodec_send_packet(decoders[index]->get(), packet.get()),
@@ -331,6 +335,26 @@ TEST_CASE("Writer 非视频帧格的来源起点仍输出零起点",
                    static_cast<double>(index) / 25.0) < 0.0001);
 }
 
+TEST_CASE("Writer 保留平均帧率无法区分的相邻视频帧",
+          "[writer][timing][video]") {
+  const auto runtime = InitRuntime();
+  OutputDirectory directory;
+  ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
+  Writer writer(cpu);
+  auto config = Config();
+  config.fps = {1124675, 44994};
+  const auto path = directory.File();
+  writer.Open(path, config);
+  for (const auto pts : {11563200, 11566800, 11570400, 11574000})
+    writer.WriteVideo(VideoFrame(pts));
+  REQUIRE_NOTHROW(writer.Finish());
+  const auto decoded = DecodeFile(path);
+  REQUIRE(decoded.video_times.size() == 4);
+  for (std::size_t index = 0; index < decoded.video_times.size(); ++index)
+    CHECK(std::abs(decoded.video_times[index] -
+                   static_cast<double>(index) / 25.0) < 0.00002);
+}
+
 TEST_CASE("Writer 音频早于视频时保留反向偏移而不按到达顺序归零",
           "[writer][timing][audio][origin]") {
   const auto runtime = InitRuntime();
@@ -376,6 +400,31 @@ TEST_CASE("Writer 支持纯音频并排空不足一个 AAC 帧的尾样本",
   CHECK(decoded.audio_sample_rate == 48000);
   CHECK(decoded.decoded_audio_samples >= 480);
   CHECK(decoded.first_audible_time < 0.03);
+}
+
+TEST_CASE("Writer 裁剪来源音频重叠并输出严格递增的 DTS", "[writer][audio]") {
+  const auto runtime = InitRuntime();
+  OutputDirectory directory;
+  ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
+  Writer writer(cpu);
+  auto config = Config(true);
+  config.video_pixel_format = AV_PIX_FMT_NONE;
+  const auto path = directory.File();
+  writer.Open(path, config);
+  // Consecutive decoded AAC frames can overlap despite increasing start PTS.
+  for (const auto pts : {234289, 235313, 236337, 236338, 236858, 237882, 238906,
+                         239930, 240954, 241978, 243002}) {
+    auto frame = AudioFrame(pts, 1024);
+    writer.WriteAudio(frame);
+    CHECK(frame->pts == pts);
+    CHECK(frame->nb_samples == 1024);
+  }
+  REQUIRE_NOTHROW(writer.Finish());
+  const auto decoded = DecodeFile(path);
+  REQUIRE(decoded.audio_packet_dts.size() > 2);
+  for (std::size_t index = 1; index < decoded.audio_packet_dts.size(); ++index)
+    CHECK(decoded.audio_packet_dts[index] >
+          decoded.audio_packet_dts[index - 1]);
 }
 
 TEST_CASE("Writer 明确报告空任务缺少轨道取消和打开失败",

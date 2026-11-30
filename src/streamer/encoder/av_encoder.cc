@@ -368,7 +368,7 @@ std::unique_ptr<ffmpeg::CodecContext> OpenVideo(
   context->width = config.width;
   context->height = config.height;
   context->framerate = config.fps;
-  context->time_base = av_inv_q(config.fps);
+  context->time_base = AV_TIME_BASE_Q;
   context->sample_aspect_ratio = {1, 1};
   context->bit_rate = config.video_bit_rate;
   context->gop_size = config.gop_size;

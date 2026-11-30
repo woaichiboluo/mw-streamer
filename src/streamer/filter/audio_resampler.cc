@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 extern "C" {
+#include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 }
 
@@ -57,11 +58,12 @@ struct ChannelLayout {
 
 class AudioResampler::Impl final {
  public:
-  explicit Impl(AudioResamplerConfig config)
+  Impl(AudioResamplerConfig config, TimestampMode timestamp_mode)
       : rate_(config.sample_rate),
         format_(config.sample_format),
         capacity_(config.input_capacity),
-        output_samples_per_frame_(config.output_samples_per_frame) {
+        output_samples_per_frame_(config.output_samples_per_frame),
+        timestamp_mode_(timestamp_mode) {
     if (rate_ <= 0 || av_get_bytes_per_sample(format_) <= 0 ||
         !av_channel_layout_check(&config.channel_layout) || capacity_ == 0 ||
         output_samples_per_frame_ < 0) {
@@ -318,6 +320,15 @@ class AudioResampler::Impl final {
                             static_cast<AVSampleFormat>(frame->format),
                             frame->sample_rate, 0, nullptr),
         "创建音频重采样器");
+    if (timestamp_mode_ == TimestampMode::kCompensate) {
+      FfmpegException::throwIfError(av_opt_set_int(context_, "async", 1, 0),
+                                    "启用音频时间戳补偿");
+      // FFmpeg defaults to 100 ms for hard compensation, which misses short
+      // overlaps large enough to make AAC packet DTS go backwards.
+      FfmpegException::throwIfError(
+          av_opt_set_double(context_, "min_hard_comp", 0.01, 0),
+          "设置音频采样增减阈值");
+    }
     FfmpegException::throwIfError(swr_init(context_), "初始化音频重采样器");
     MW_LOG_INFO(
         "streamer",
@@ -426,6 +437,7 @@ class AudioResampler::Impl final {
   const AVSampleFormat format_;
   const std::size_t capacity_;
   const int output_samples_per_frame_;
+  const TimestampMode timestamp_mode_;
   std::unique_ptr<ffmpeg::internal::AudioFrameAdapter> adapter_;
   std::optional<AvDecoderReadResult> block_pending_;
   AvDecoderReadResult block_metadata_;
@@ -447,7 +459,10 @@ class AudioResampler::Impl final {
 };
 
 AudioResampler::AudioResampler(AudioResamplerConfig config)
-    : impl_(std::make_unique<Impl>(config)) {}
+    : AudioResampler(config, TimestampMode::kPreserve) {}
+AudioResampler::AudioResampler(AudioResamplerConfig config,
+                               TimestampMode timestamp_mode)
+    : impl_(std::make_unique<Impl>(config, timestamp_mode)) {}
 AudioResampler::~AudioResampler() = default;
 bool AudioResampler::TryPushFrame(const AvDecoderReadResult& input) {
   return impl_->TryPushFrame(input);

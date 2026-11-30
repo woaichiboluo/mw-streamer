@@ -59,6 +59,7 @@ class MW_STREAMER_API AvEncoder final {
   // attempted. On failure, logs, retains the exception in error(), releases
   // partial resources and returns false; a subsequent Start may retry. Repeated
   // Start before Stop returns false without changing the active session.
+  // Video timestamps use AV_TIME_BASE_Q and audio uses 1/sample_rate.
   [[nodiscard]] bool Start(const AvEncoderConfig& config) noexcept;
   // Thread-safe owned snapshot of actual encoded tracks (video 0, audio 1).
   // Available immediately after Start, retained after Stop, empty before Start

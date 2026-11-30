@@ -354,7 +354,7 @@ TEST_CASE("AvEncoder 同步初始化按配置提供单轨或双轨描述",
       CHECK(parameters->width == 64);
       CHECK(parameters->height == 64);
       CHECK(stream.time_base.num == 1);
-      CHECK(stream.time_base.den == 30);
+      CHECK(stream.time_base.den == 1000000);
     } else {
       ++audios;
       CHECK(parameters->codec_type == AVMEDIA_TYPE_AUDIO);
@@ -395,9 +395,10 @@ TEST_CASE("AvEncoder 保留视频非零起点与缺口并换算分数帧率时�
   CHECK(encoder.streams()[0].codec_parameters.get()->width == 64);
   streams = encoder.streams();
   auto source = VideoFrame();
-  const int64_t expected_pts[]{10, 11, 14};
+  const int64_t source_pts[]{30030, 33033, 42042};
+  const int64_t expected_pts[]{333667, 367033, 467133};
   for (int index = 0; index < 3; ++index) {
-    source->pts = expected_pts[index] * 3003;
+    source->pts = source_pts[index];
     source->duration = 3003;
     REQUIRE(encoder.TryPushVideo(source));
     REQUIRE(capture.WaitPackets(static_cast<std::size_t>(index + 1)));
@@ -410,9 +411,9 @@ TEST_CASE("AvEncoder 保留视频非零起点与缺口并换算分数帧率时�
     CHECK(packet->stream_index == streams[0].stream_index);
     CHECK(packet->pts == expected_pts[index]);
     CHECK(packet->dts == expected_pts[index]);
-    CHECK(packet->duration == 1);
-    CHECK(packet->time_base.num == 1001);
-    CHECK(packet->time_base.den == 30000);
+    CHECK(packet->duration == 33367);
+    CHECK(packet->time_base.num == 1);
+    CHECK(packet->time_base.den == 1000000);
   }
   CHECK(source->pts == 42042);
   CHECK(source->duration == 3003);
@@ -523,7 +524,8 @@ TEST_CASE("AvEncoder 逐帧写入业务 SEI 并通过 AvDecoder 回读",
     if (index && packet->pts < capture.packets[index - 1]->pts)
       reordered = true;
     REQUIRE(packet->opaque_ref);
-    CHECK(packet->opaque_ref->data[0] == packet->pts - 30);
+    const auto source_pts = 90000 + 3000 * packet->opaque_ref->data[0];
+    CHECK(packet->pts == av_rescale_q(source_pts, {1, 90000}, AV_TIME_BASE_Q));
     REQUIRE(decoder.PushPacket(packet));
   }
   CHECK(reordered);
@@ -533,7 +535,8 @@ TEST_CASE("AvEncoder 逐帧写入业务 SEI 并通过 AvDecoder 回读",
     REQUIRE(decoded.status == AvDecoderReadStatus::kFrame);
     REQUIRE(decoded.frame);
     const auto& frame = *decoded.frame;
-    CHECK(frame->pts == 30 + index);
+    CHECK(frame->pts ==
+          av_rescale_q(90000 + 3000 * index, {1, 90000}, AV_TIME_BASE_Q));
     CHECK(std::abs(frame->data[0][0] - (35 + 13 * index)) <= 4);
     const auto message = frame.FindSei(uuid);
     if (index == empty_frame) {
@@ -778,15 +781,16 @@ TEST_CASE("AvEncoder 多个音频小块重新分块后保留双轨相对起点",
   }
   REQUIRE(video.size() == std::size(chunks));
   REQUIRE(audio.size() == 4);
-  CHECK(video.front()->pts == 60);
+  CHECK(video.front()->pts == 2000000);
   CHECK(audio.front()->pts == 108000 - 1024);
   CHECK(audio.back()->pts == 108000 + 2048);
   CHECK(audio.back()->duration == 960);
   // Remove only AAC's native encoder delay when comparing the source origins:
   // video starts at 2 s, audio at 2.25 s, so the 250 ms separation must
   // survive.
-  CHECK((audio.front()->pts + 1024) * 30 - video.front()->pts * 48000 ==
-        12000 * 30);
+  CHECK(av_rescale_q(audio.front()->pts + 1024, {1, 48000}, AV_TIME_BASE_Q) -
+            video.front()->pts ==
+        250000);
   const auto decoded_audio = Decode(streams[1], audio);
   // The native AAC decoder discards its 1024-sample priming packet.
   REQUIRE(decoded_audio.size() == 3);
@@ -827,8 +831,9 @@ TEST_CASE("AvEncoder 保留原生 B 帧重排的 PTS 和 DTS",
   REQUIRE(video.size() == kFrames);
   bool reordered = false;
   for (std::size_t index = 0; index < video.size(); ++index) {
-    CHECK(video[index]->pts >= 30);
-    CHECK(video[index]->pts < 30 + kFrames);
+    CHECK(video[index]->pts >= 1000000);
+    CHECK(video[index]->pts <
+          av_rescale_q(90000 + 3000 * kFrames, {1, 90000}, AV_TIME_BASE_Q));
     CHECK(video[index]->dts != AV_NOPTS_VALUE);
     reordered |= video[index]->pts != video[index]->dts;
     if (index > 0) CHECK(video[index]->dts > video[index - 1]->dts);
@@ -837,7 +842,8 @@ TEST_CASE("AvEncoder 保留原生 B 帧重排的 PTS 和 DTS",
   const auto decoded = Decode(streams.front(), video);
   REQUIRE(decoded.size() == kFrames);
   for (int index = 0; index < kFrames; ++index) {
-    CHECK(decoded[static_cast<std::size_t>(index)]->pts == 30 + index);
+    CHECK(decoded[static_cast<std::size_t>(index)]->pts ==
+          av_rescale_q(90000 + 3000 * index, {1, 90000}, AV_TIME_BASE_Q));
   }
 }
 
@@ -941,7 +947,8 @@ TEST_CASE("AvEncoder 视频队列满拒绝新帧并保留调用方时间轴间�
   REQUIRE(encoder.TryPushVideo(source));
   encoder.Stop();
   REQUIRE(capture.packets.size() == 5);
-  const std::array<std::int64_t, 5> expected_pts{30, 31, 32, 33, 35};
+  const std::array<std::int64_t, 5> expected_pts{1000000, 1033333, 1066667,
+                                                 1100000, 1166667};
   const auto decoded = Decode(encoder.streams().front(), capture.packets);
   REQUIRE(decoded.size() == expected_pts.size());
   for (std::size_t index = 0; index < expected_pts.size(); ++index) {
@@ -1409,8 +1416,8 @@ TEST_CASE("AvEncoder 共享 CUDA 设备支持 CPU 上传与 GPU 帧直接编码"
   encoder.Stop();
   CHECK_FALSE(encoder.error());
   REQUIRE(capture.packets.size() == 2);
-  CHECK(capture.packets[0]->pts == 30);
-  CHECK(capture.packets[1]->pts == 31);
+  CHECK(capture.packets[0]->pts == 1000000);
+  CHECK(capture.packets[1]->pts == 1033333);
   const auto frames = Decode(streams[0], capture.packets);
   REQUIRE(frames.size() == 2);
   CHECK(frames[0].FindSei(sei_uuid) == cpu_sei);
@@ -1454,14 +1461,14 @@ TEST_CASE("AvEncoder 自动下载 GPU 帧后送入 CPU 编码器",
   CHECK_FALSE(capture.error);
   CHECK(capture.error_count == 0);
   REQUIRE(capture.packets.size() == 1);
-  CHECK(capture.packets[0]->pts == 30);
-  CHECK(capture.packets[0]->duration == 1);
+  CHECK(capture.packets[0]->pts == 1000000);
+  CHECK(capture.packets[0]->duration == 33333);
   const auto frames = Decode(streams[0], capture.packets);
   REQUIRE(frames.size() == 1);
   const auto& decoded = frames[0];
   CHECK(decoded->width == config.width);
   CHECK(decoded->height == config.height);
-  CHECK(decoded->pts == 30);
+  CHECK(decoded->pts == 1000000);
   REQUIRE(decoded->format == AV_PIX_FMT_YUV420P);
   for (int row = 0; row < config.height; ++row) {
     const auto* pixels = decoded->data[0] + row * decoded->linesize[0];
