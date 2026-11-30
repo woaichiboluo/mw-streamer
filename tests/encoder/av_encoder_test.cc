@@ -498,9 +498,10 @@ TEST_CASE("AvEncoder 逐帧写入业务 SEI 并通过 AvDecoder 回读",
     REQUIRE(frame->opaque_ref);
     frame->opaque_ref->data[0] = static_cast<std::uint8_t>(index);
     if (index != empty_frame) {
-      auto& payload = payloads[static_cast<std::size_t>(index)];
+      const auto payload_index = static_cast<std::size_t>(index);
+      auto& payload = payloads[payload_index];
       // 包含 UUID 后分别是 254、255 和 256 字节。
-      payload.resize(238 + index % 3, static_cast<std::uint8_t>(index));
+      payload.resize(238 + payload_index % 3, static_cast<std::uint8_t>(index));
       std::copy(std::begin(escape_sequences), std::end(escape_sequences),
                 payload.begin());
       frame.SetSei(uuid, {reinterpret_cast<const char*>(payload.data()),

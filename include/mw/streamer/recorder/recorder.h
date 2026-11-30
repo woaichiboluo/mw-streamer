@@ -26,7 +26,7 @@ struct RecorderConfig {
   std::size_t max_queue_bytes = 64 * 1024 * 1024;
   // For .m3u8 only. Nonempty entries are written as UTF-8 mdta tags in the
   // fMP4 initialization segment. The media playlist is published as EVENT.
-  std::map<std::string, std::string> hls_init_metadata;
+  std::map<std::string, std::string> hls_init_metadata{};
 };
 
 enum class RecorderState { kStopped, kRunning, kStopping, kFailed };
