@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -334,6 +335,88 @@ TEST_CASE("Recorder writes independently decodable fragmented MP4",
   CHECK_FALSE(recorder.timestamp_mapping());
   recorder.Stop();
   CHECK_FALSE(recorder.timestamp_mapping());
+}
+
+TEST_CASE("Recorder copies MP4-compatible audio and transcodes A-law to AAC",
+          "[recorder][integration][audio]") {
+  const bool alaw = GENERATE(false, true);
+  const bool hls = GENERATE(false, true);
+  constexpr int kSamplesPerPacket = 160;
+  constexpr int kPackets = 7;
+  constexpr int kSampleRate = 8000;
+  ffmpeg::StreamInfo stream;
+  stream.stream_index = 7;
+  stream.time_base = {1, 90000};
+  auto* parameters = stream.codec_parameters.get();
+  parameters->codec_type = AVMEDIA_TYPE_AUDIO;
+  parameters->codec_id = alaw ? AV_CODEC_ID_PCM_ALAW : AV_CODEC_ID_PCM_S16LE;
+  parameters->sample_rate = kSampleRate;
+  av_channel_layout_default(&parameters->ch_layout, 1);
+  parameters->bits_per_coded_sample = alaw ? 8 : 16;
+  parameters->block_align = alaw ? 1 : 2;
+
+  const OutputDirectory output;
+  const auto path = output.File(hls ? "audio.m3u8" : "audio.mp4");
+  Recorder recorder;
+  REQUIRE(recorder.Start({stream}, RecorderConfig{path}));
+  ffmpeg::Packet source;
+  REQUIRE(av_new_packet(source.get(),
+                        kSamplesPerPacket * parameters->block_align) >= 0);
+  std::fill_n(source->data, source->size, alaw ? 0xd5 : 0x00);
+  source->time_base = stream.time_base;
+  source->stream_index = stream.stream_index;
+  source->duration =
+      av_rescale_q(kSamplesPerPacket, {1, kSampleRate}, stream.time_base);
+  const auto start = av_rescale_q(10, {1, 1}, stream.time_base);
+  for (int i = 0; i < kPackets; ++i) {
+    source->pts = source->dts = start + i * source->duration;
+    REQUIRE(recorder.TrySubmitPacket(source));
+  }
+  recorder.Stop();
+  const auto status = recorder.status();
+  INFO(status.error);
+  REQUIRE(status.state == RecorderState::kStopped);
+  CHECK(status.dropped_packets == 0);
+  const auto mapping = recorder.timestamp_mapping();
+  REQUIRE(mapping);
+  CHECK(av_compare_ts(mapping->origin_pts, mapping->origin_time_base, start,
+                      stream.time_base) == 0);
+  REQUIRE(mapping->tracks.size() == 1);
+  CHECK(mapping->tracks.front().input_stream_index == stream.stream_index);
+  CHECK(av_cmp_q(mapping->tracks.front().input_time_base, stream.time_base) ==
+        0);
+
+  const auto input = OpenMedia(path);
+  REQUIRE(input->nb_streams == 1);
+  const auto* audio = input->streams[0];
+  CHECK(audio->codecpar->codec_id ==
+        (alaw ? AV_CODEC_ID_AAC : AV_CODEC_ID_PCM_S16LE));
+  CHECK(audio->codecpar->ch_layout.nb_channels == 1);
+  ffmpeg::StreamInfo recorded;
+  recorded.stream_index = 0;
+  recorded.time_base = audio->time_base;
+  recorded.codec_parameters = ffmpeg::CodecParameters(*audio->codecpar);
+  std::vector<ffmpeg::Packet> packets;
+  std::int64_t samples = 0;
+  ffmpeg::Packet packet;
+  int result;
+  while ((result = av_read_frame(input.get(), packet.get())) >= 0) {
+    if (!alaw) {
+      REQUIRE(packet->size % source->size == 0);
+      CHECK(std::all_of(packet->data, packet->data + packet->size,
+                        [](auto byte) { return byte == 0; }));
+    }
+    samples += av_rescale_q(packet->duration, audio->time_base,
+                            {1, audio->codecpar->sample_rate});
+    packets.push_back(packet.Ref());
+    packet.Unref();
+  }
+  REQUIRE(result == AVERROR_EOF);
+  CHECK(DecodeCount(recorded, packets) > 0);
+  const auto expected_samples = av_rescale(
+      kPackets * kSamplesPerPacket, audio->codecpar->sample_rate, kSampleRate);
+  CHECK(samples >= expected_samples);
+  CHECK(samples <= expected_samples + (alaw ? 2048 : 0));
 }
 
 TEST_CASE("Recorder writes HLS initialization metadata while recording",

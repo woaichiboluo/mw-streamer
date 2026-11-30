@@ -10,8 +10,13 @@
 #include <stdexcept>
 #include <utility>
 
+extern "C" {
+#include <libavformat/avformat.h>
+}
+
 #include "mw/log.h"
 #include "mw/streamer/platform/thread.h"
+#include "streamer/recorder/audio_transcoder.h"
 #include "streamer/recorder/packet_file_writer.h"
 
 namespace mw::streamer {
@@ -48,12 +53,11 @@ void Validate(const std::vector<ffmpeg::StreamInfo>& streams,
         (codec->codec_id == AV_CODEC_ID_H264 ||
          codec->codec_id == AV_CODEC_ID_HEVC)) {
       video = true;
-    } else if (codec->codec_type == AVMEDIA_TYPE_AUDIO && !audio &&
-               codec->codec_id == AV_CODEC_ID_AAC) {
+    } else if (codec->codec_type == AVMEDIA_TYPE_AUDIO && !audio) {
       audio = true;
     } else {
       throw std::invalid_argument(
-          "Recorder 仅支持单路 H264/H265 视频和 AAC 音频");
+          "Recorder 最多支持一路 H264/H265 视频和一路音频");
     }
     for (std::size_t j = 0; j < i; ++j) {
       if (streams[i].stream_index == streams[j].stream_index)
@@ -67,6 +71,13 @@ std::size_t PacketBytes(const AVPacket& packet) {
   for (int i = 0; i < packet.side_data_elems; ++i)
     bytes += packet.side_data[i].size;
   return bytes;
+}
+
+bool CanMuxAudio(AVCodecID codec) {
+  // Both .mp4 files and .m3u8 media segments use the MP4 muxer.
+  const auto* format = av_guess_format("mp4", nullptr, nullptr);
+  if (!format) throw std::runtime_error("Recorder 找不到 MP4 封装器");
+  return avformat_query_codec(format, codec, FF_COMPLIANCE_NORMAL) > 0;
 }
 
 }  // namespace
@@ -174,8 +185,49 @@ class Recorder::Impl final {
  private:
   void Run() noexcept {
     try {
-      internal::PacketFileWriter writer(streams_, config_.path, true,
+      auto output_streams = streams_;
+      const ffmpeg::StreamInfo* audio_source = nullptr;
+      std::optional<internal::AudioTranscoder> audio;
+      for (std::size_t i = 0; i < streams_.size(); ++i) {
+        const auto& source = streams_[i];
+        const auto* codec = source.codec_parameters.get();
+        if (codec->codec_type != AVMEDIA_TYPE_AUDIO ||
+            CanMuxAudio(codec->codec_id)) {
+          continue;
+        }
+        audio_source = &source;
+        audio.emplace(source);
+        output_streams[i] = audio->stream();
+        MW_LOG_INFO("streamer",
+                    "Recorder 录制音频转码: stream={} codec={} -> aac",
+                    source.stream_index, avcodec_get_name(codec->codec_id));
+      }
+      internal::PacketFileWriter writer(output_streams, config_.path, true,
                                         config_.hls_init_metadata);
+      const auto save_mapping = [&] {
+        if (timestamp_mapping_) return;
+        auto mapping = writer.timestamp_mapping();
+        if (mapping && audio_source) {
+          for (auto& track : mapping->tracks) {
+            if (track.input_stream_index == audio_source->stream_index)
+              track.input_time_base = audio_source->time_base;
+          }
+        }
+        timestamp_mapping_ = std::move(mapping);
+      };
+      const internal::AudioTranscoder::OnPacket write =
+          [&](ffmpeg::Packet packet) {
+            writer.Write(std::move(packet));
+            std::lock_guard<std::mutex> lock(mutex_);
+            save_mapping();
+            ++status_.written_packets;
+            MW_LOG_TRACE("streamer",
+                         "Recorder 完成写包: instance={} written={} queue={} "
+                         "queue_bytes={}",
+                         static_cast<const void*>(this),
+                         status_.written_packets, queue_.size(),
+                         status_.queue_bytes);
+          };
       MW_LOG_INFO("streamer", "Recorder 开始录像: instance={} path={}",
                   static_cast<const void*>(this), config_.path);
       for (;;) {
@@ -197,24 +249,19 @@ class Recorder::Impl final {
                        (*packet)->time_base.den, (*packet)->size, queue_.size(),
                        status_.queue_bytes);
         }
-        writer.Write(std::move(*packet));
-        {
-          std::lock_guard<std::mutex> lock(mutex_);
-          if (!timestamp_mapping_)
-            timestamp_mapping_ = writer.timestamp_mapping();
-          ++status_.written_packets;
-          MW_LOG_TRACE("streamer",
-                       "Recorder 完成写包: instance={} written={} queue={} "
-                       "queue_bytes={}",
-                       static_cast<const void*>(this), status_.written_packets,
-                       queue_.size(), status_.queue_bytes);
+        if (audio_source &&
+            (*packet)->stream_index == audio_source->stream_index) {
+          writer.SetOriginFrom(*packet->get(), *audio_source);
+          audio->Write(*packet, write);
+        } else {
+          write(std::move(*packet));
         }
       }
+      if (audio) audio->Finish(write);
       writer.Finish();
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!timestamp_mapping_)
-          timestamp_mapping_ = writer.timestamp_mapping();
+        save_mapping();
         status_.state = RecorderState::kStopped;
         MW_LOG_DEBUG("streamer",
                      "Recorder 排空完成: instance={} written={} dropped={} "

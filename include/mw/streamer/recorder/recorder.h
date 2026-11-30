@@ -80,8 +80,10 @@ class MW_STREAMER_API Recorder final {
   // Stop waits for the callback to return. Registration survives restarts.
   void SetOnError(OnError callback);
 
-  // Supports H264/H265 video and AAC audio, at most one of each. Copies track
-  // descriptions. Invalid config/tracks throw invalid_argument. False if the
+  // Supports at most one H264/H265 video track and one audio track. Copies
+  // track descriptions. Audio is copied when the MP4 muxer supports its codec,
+  // otherwise the writer thread decodes, resamples and encodes it as AAC.
+  // Invalid config/tracks throw invalid_argument. False if the
   // previous worker has not been joined or a new thread could not be started.
   // True means packets may be queued, not that the file has opened: opening,
   // all writes and finalization run on the worker and report failure in status.
@@ -103,7 +105,8 @@ class MW_STREAMER_API Recorder final {
   // For a track, rescale the origin into input_time_base, subtract it from
   // the input PTS, then rescale the result into file_time_base. The mapping
   // describes the clock even if a particular packet was dropped or the file
-  // is incomplete. Stop preserves it.
+  // is incomplete. Transcoded audio keeps the source clock, with encoder delay
+  // and repacketization. Stop preserves the mapping.
   std::optional<RecorderTimestampMapping> timestamp_mapping() const;
   // Rejects submissions and asks the writer to drain/finalize asynchronously.
   // Safe concurrently with submissions/status. Stop still joins the worker.
