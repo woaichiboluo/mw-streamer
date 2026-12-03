@@ -33,15 +33,8 @@ void Validate(const std::vector<ffmpeg::StreamInfo>& streams,
   if (extension != ".mp4" && extension != ".m3u8") {
     throw std::invalid_argument("Recorder 路径需要 .mp4 或 .m3u8 扩展名");
   }
-  if (!config.hls_init_metadata.empty() && extension != ".m3u8") {
-    throw std::invalid_argument("Recorder 的 HLS 初始化元数据需要 .m3u8 路径");
-  }
-  for (const auto& [key, value] : config.hls_init_metadata) {
-    if (key.empty() || key.find('\0') != std::string::npos ||
-        value.find('\0') != std::string::npos) {
-      throw std::invalid_argument("Recorder 的 HLS 初始化元数据无效");
-    }
-  }
+  if (config.hls_event_playlist && extension != ".m3u8")
+    throw std::invalid_argument("Recorder 的 EVENT 播放列表需要 .m3u8 路径");
   if (streams.empty() || streams.size() > 2)
     throw std::invalid_argument("Recorder 需要一至两条音视频轨道");
   bool video = false;
@@ -73,11 +66,29 @@ std::size_t PacketBytes(const AVPacket& packet) {
   return bytes;
 }
 
-bool CanMuxAudio(AVCodecID codec) {
-  // Both .mp4 files and .m3u8 media segments use the MP4 muxer.
+bool CanCopyAudio(const AVCodecParameters& codec, bool hls) {
+  if (hls) {
+    // The MPEG-TS muxer does not expose its supported audio IDs through
+    // avformat_query_codec().
+    switch (codec.codec_id) {
+      case AV_CODEC_ID_AAC:
+        // Raw AAC needs AudioSpecificConfig for FFmpeg to add ADTS headers.
+        return codec.extradata_size > 0;
+      case AV_CODEC_ID_MP2:
+      case AV_CODEC_ID_MP3:
+      case AV_CODEC_ID_AAC_LATM:
+      case AV_CODEC_ID_AC3:
+      case AV_CODEC_ID_EAC3:
+      case AV_CODEC_ID_DTS:
+      case AV_CODEC_ID_OPUS:
+        return true;
+      default:
+        return false;
+    }
+  }
   const auto* format = av_guess_format("mp4", nullptr, nullptr);
   if (!format) throw std::runtime_error("Recorder 找不到 MP4 封装器");
-  return avformat_query_codec(format, codec, FF_COMPLIANCE_NORMAL) > 0;
+  return avformat_query_codec(format, codec.codec_id, FF_COMPLIANCE_NORMAL) > 0;
 }
 
 }  // namespace
@@ -186,13 +197,15 @@ class Recorder::Impl final {
   void Run() noexcept {
     try {
       auto output_streams = streams_;
+      const bool hls =
+          std::filesystem::u8path(config_.path).extension() == ".m3u8";
       const ffmpeg::StreamInfo* audio_source = nullptr;
       std::optional<internal::AudioTranscoder> audio;
       for (std::size_t i = 0; i < streams_.size(); ++i) {
         const auto& source = streams_[i];
         const auto* codec = source.codec_parameters.get();
         if (codec->codec_type != AVMEDIA_TYPE_AUDIO ||
-            CanMuxAudio(codec->codec_id)) {
+            CanCopyAudio(*codec, hls)) {
           continue;
         }
         audio_source = &source;
@@ -203,7 +216,7 @@ class Recorder::Impl final {
                     source.stream_index, avcodec_get_name(codec->codec_id));
       }
       internal::PacketFileWriter writer(output_streams, config_.path, true,
-                                        config_.hls_init_metadata);
+                                        config_.hls_event_playlist);
       const auto save_mapping = [&] {
         if (timestamp_mapping_) return;
         auto mapping = writer.timestamp_mapping();

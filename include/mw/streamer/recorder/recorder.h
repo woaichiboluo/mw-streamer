@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,15 +17,14 @@
 namespace mw::streamer {
 
 struct RecorderConfig {
-  // Local .mp4 (fragmented MP4) or .m3u8 (HLS with fMP4 segments).
+  // Local .mp4 (fragmented MP4) or .m3u8 (HLS with MPEG-TS segments).
   // The parent directory must exist. Generated files replace matching names.
   std::string path;
   // Accounts for queued packet headers, payloads and side data. Excludes the
   // packet being written and FFmpeg's internal muxing/IO buffers.
   std::size_t max_queue_bytes = 64 * 1024 * 1024;
-  // For .m3u8 only. Nonempty entries are written as UTF-8 mdta tags in the
-  // fMP4 initialization segment. The media playlist is published as EVENT.
-  std::map<std::string, std::string> hls_init_metadata{};
+  // For .m3u8 only. Publish an EVENT playlist as segments are written.
+  bool hls_event_playlist = false;
 };
 
 enum class RecorderState { kStopped, kRunning, kStopping, kFailed };
@@ -81,8 +79,8 @@ class MW_STREAMER_API Recorder final {
   void SetOnError(OnError callback);
 
   // Supports at most one H264/H265 video track and one audio track. Copies
-  // track descriptions. Audio is copied when the MP4 muxer supports its codec,
-  // otherwise the writer thread decodes, resamples and encodes it as AAC.
+  // track descriptions. Copies video and compatible audio. The writer thread
+  // transcodes audio that needs conversion for the selected container to AAC.
   // Invalid config/tracks throw invalid_argument. False if the
   // previous worker has not been joined or a new thread could not be started.
   // True means packets may be queued, not that the file has opened: opening,

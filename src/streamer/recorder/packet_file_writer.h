@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <map>
 #include <memory>
 #include <new>
 #include <optional>
@@ -17,7 +16,6 @@
 extern "C" {
 #include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
-#include <libavutil/dict.h>
 #include <libavutil/intreadwrite.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
@@ -51,18 +49,20 @@ class PacketFileWriter final {
  public:
   PacketFileWriter(const std::vector<ffmpeg::StreamInfo>& streams,
                    const std::string& path, bool normalize_timestamps = true,
-                   const std::map<std::string, std::string>& hls_metadata = {})
-      : streams_(streams), normalize_timestamps_(normalize_timestamps) {
+                   bool hls_event_playlist = false)
+      : streams_(streams),
+        normalize_timestamps_(normalize_timestamps),
+        hls_(std::filesystem::u8path(path).extension() == ".m3u8") {
     const auto local_path = std::filesystem::u8path(path);
-    const bool hls = local_path.extension() == ".m3u8";
     // Force the local file protocol even for names that contain a colon.
     const auto file_url = "file:" + path;
     const auto output_url =
-        hls ? "file:" + std::filesystem::absolute(local_path).generic_u8string()
+        hls_
+            ? "file:" + std::filesystem::absolute(local_path).generic_u8string()
             : file_url;
     AVFormatContext* raw = nullptr;
     const int result = avformat_alloc_output_context2(
-        &raw, nullptr, hls ? "hls" : "mp4", output_url.c_str());
+        &raw, nullptr, hls_ ? "hls" : "mp4", output_url.c_str());
     context_.reset(raw);
     FfmpegException::throwIfError(result, "创建录像封装上下文");
     if (!context_) throw std::bad_alloc();
@@ -74,7 +74,8 @@ class PacketFileWriter final {
                                   info.codec_parameters.get()),
           "复制录像轨道参数");
       stream->codecpar->codec_tag = 0;
-      if (hls && stream->codecpar->codec_id == AV_CODEC_ID_HEVC) {
+      // The outer FFmpeg HLS muxer checks HEVC's tag even for MPEG-TS.
+      if (hls_ && stream->codecpar->codec_id == AV_CODEC_ID_HEVC) {
         stream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
       }
       stream->time_base = info.time_base;
@@ -82,31 +83,21 @@ class PacketFileWriter final {
       stream->sample_aspect_ratio = info.sample_aspect_ratio;
     }
     ffmpeg::AvDictionary options;
-    if (hls) {
+    if (hls_) {
       // The recorder already subtracts the presentation origin. In particular,
       // a negative first video DTS due to B frames must not shift it again.
       context_->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
-      for (const auto& [key, value] : hls_metadata) {
-        FfmpegException::throwIfError(
-            av_dict_set(&context_->metadata, key.c_str(), value.c_str(), 0),
-            "设置 HLS 初始化元数据");
-      }
-      options.Set("hls_playlist_type", hls_metadata.empty() ? "vod" : "event");
-      options.Set("hls_segment_type", "fmp4");
+      options.Set("hls_playlist_type", hls_event_playlist ? "event" : "vod");
+      options.Set("hls_segment_type", "mpegts");
       options.Set("hls_time", "5");
       options.Set("hls_segment_options",
-                  hls_metadata.empty()
-                      ? "movflags=+delay_moov:movie_timescale=1000000"
-                      : "movflags=+delay_moov+use_metadata_tags:movie_"
-                        "timescale=1000000");
-      options.Set("hls_fmp4_init_filename",
-                  local_path.stem().u8string() + "_init.mp4");
+                  "mpegts_copyts=1:avoid_negative_ts=disabled");
       auto segment = output_url.substr(0, output_url.size() - 5);
       for (std::size_t pos = 0;
            (pos = segment.find('%', pos)) != std::string::npos; pos += 2) {
         segment.insert(pos, 1, '%');
       }
-      options.Set("hls_segment_filename", segment + "_%05d.m4s");
+      options.Set("hls_segment_filename", segment + "_%05d.ts");
     } else {
       FfmpegException::throwIfError(
           avio_open(&context_->pb, file_url.c_str(), AVIO_FLAG_WRITE),
@@ -165,7 +156,7 @@ class PacketFileWriter final {
     const auto& info = streams_[index];
     // Match the MP4 muxer's detection: only ADTS needs aac_adtstoasc. Raw AAC
     // can be copied even when its input track has no AudioSpecificConfig.
-    if (info.codec_parameters.get()->codec_id == AV_CODEC_ID_AAC &&
+    if (!hls_ && info.codec_parameters.get()->codec_id == AV_CODEC_ID_AAC &&
         packet->size > 2 && (AV_RB16(packet->data) & 0xfff0) == 0xfff0) {
       if (!audio_filter_) {
         const auto* filter = av_bsf_get_by_name("aac_adtstoasc");
@@ -243,6 +234,7 @@ class PacketFileWriter final {
 
   const std::vector<ffmpeg::StreamInfo>& streams_;
   const bool normalize_timestamps_;
+  const bool hls_;
   std::unique_ptr<AVFormatContext, FormatDeleter> context_;
   std::unique_ptr<AVBSFContext, BitstreamFilterDeleter> audio_filter_;
   std::size_t audio_index_ = 0;

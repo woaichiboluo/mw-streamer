@@ -262,6 +262,10 @@ TEST_CASE("Writer 保存全部视频帧并保留缺口与编码重排",
         0);
   REQUIRE_NOTHROW(writer.Finish());
   CHECK_NOTHROW(writer.Finish());
+  if (std::filesystem::u8path(path).extension() == ".m3u8") {
+    CHECK(std::filesystem::exists(
+        std::filesystem::u8path(directory.File("result_00000.ts"))));
+  }
   const auto decoded = DecodeFile(path);
   REQUIRE(decoded.video_times.size() == expected.size());
   CHECK(decoded.reordered);

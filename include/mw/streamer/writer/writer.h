@@ -33,7 +33,7 @@ class MW_STREAMER_API Writer final {
   Writer& operator=(const Writer&) = delete;
 
   // Single-use session. Local .mp4 or .m3u8 path; parent must exist and
-  // matching output names are overwritten. HLS uses fMP4 segments.
+  // matching output names are overwritten. HLS uses MPEG-TS segments.
   // NONE disables an input track, as in AvEncoderConfig. Video dimensions and
   // FPS must be explicit. No resize, FPS conversion or realtime pacing.
   // Audio conversion aligns samples to the source timeline and can trim

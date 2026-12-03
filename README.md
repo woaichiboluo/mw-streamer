@@ -35,7 +35,7 @@
 直接提交解码后的采样格式、采样率和声道布局，由现有 `AudioResampler` 转换到编码
 目标。CPU/CUDA 视频复用编码器的设备与帧布局校验，调用线程无需预先绑定 CUDA
 context。路径可以是本地 `.mp4` 或 `.m3u8`，父目录须已存在，同名输出会覆盖。
-`.mp4` 写入单个 fMP4 文件，`.m3u8` 写入带 fMP4 分片的 HLS 点播列表。
+`.mp4` 写入单个 fMP4 文件，`.m3u8` 写入带 MPEG-TS 分片的 HLS 点播列表。
 
 输入帧、共享像素和音频样本只读，每轨必须有有效且严格递增的来源 PTS/time_base。
 writer 等所有启用轨道首帧到齐后，自动取最早的来源呈现时间作为共同起点；编码包
@@ -49,12 +49,12 @@ writer 等所有启用轨道首帧到齐后，自动取最早的来源呈现时�
 
 ## 编码包交付与录制
 
-`Recorder` 接收已编码的 H.264/H.265 视频包和 AAC 音频包。输出路径为
-`.mp4` 时写入 fragmented MP4，为 `.m3u8` 时写入带 fMP4 分片的 HLS VOD。
-HLS 目标分片时长为 1 秒，视频按源关键帧切片。调用 `Stop()` 等待已提交的包写完，并完成播放列表。
-设置 `RecorderConfig::hls_init_metadata` 可让 FFmpeg 在 fMP4 初始化段写入 `mdta` 文本，
-例如 `{{"manifest", "manifest.fb"}, {"events", "events.fb"}}`。FFmpeg 通过单份 M3U8 的
-`EXT-X-MAP` 引用初始化段，录制期间持续更新 EVENT 播放列表。调用方可以独立更新这些 URI 指向的文件。
+`Recorder` 接收已编码的 H.264/H.265 视频包和音频包。输出路径为
+`.mp4` 时写入 fragmented MP4，为 `.m3u8` 时写入 MPEG-TS 分片和 HLS 播放列表。
+视频和兼容的音频直接拷贝，HLS 保留 MP3 音轨。需要转换的音轨编码为 AAC。
+HLS 目标分片时长为 5 秒，视频按源关键帧切片。默认生成 VOD 播放列表，设置
+`RecorderConfig::hls_event_playlist` 可在录制期间持续更新 EVENT 播放列表。
+调用 `Stop()` 等待已提交的包写完，并完成播放列表。
 
 `RemuxPipeline` 默认立即交付输入编码包，不按播放时钟等待。实时流录制不再额外
 节流；本地文件或网络点播文件的转封装按可处理的速度完成，媒体时间戳和播放时长

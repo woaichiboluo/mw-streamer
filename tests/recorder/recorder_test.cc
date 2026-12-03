@@ -22,7 +22,6 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
-#include <libavutil/dict.h>
 #include <libavutil/mem.h>
 }
 
@@ -126,7 +125,8 @@ struct CodecCloser {
 };
 
 std::size_t DecodeCount(const ffmpeg::StreamInfo& stream,
-                        const std::vector<ffmpeg::Packet>& packets) {
+                        const std::vector<ffmpeg::Packet>& packets,
+                        bool decode_padding = false) {
   const auto* codec =
       avcodec_find_decoder(stream.codec_parameters.get()->codec_id);
   REQUIRE(codec != nullptr);
@@ -137,6 +137,7 @@ std::size_t DecodeCount(const ffmpeg::StreamInfo& stream,
                                         stream.codec_parameters.get()) >= 0);
   decoder->pkt_timebase = stream.time_base;
   decoder->thread_count = 1;
+  if (decode_padding) decoder->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
   REQUIRE(avcodec_open2(decoder.get(), codec, nullptr) >= 0);
   std::size_t count = 0;
   const auto receive = [&] {
@@ -173,6 +174,7 @@ void CheckRecording(const std::string& path, const Media& source,
   REQUIRE(packets.size() == source.packets.size());
   std::vector<std::int64_t> original_start;
   std::vector<std::int64_t> recorded_start;
+  const bool mpegts = fs::u8path(path).extension() == ".m3u8";
   for (const auto& original : source.streams) {
     const int index = av_find_best_stream(
         input.get(), original.codec_parameters.get()->codec_type, -1, -1,
@@ -185,7 +187,11 @@ void CheckRecording(const std::string& path, const Media& source,
     recorded.codec_parameters = ffmpeg::CodecParameters(*stream->codecpar);
     CHECK(recorded.codec_parameters.get()->codec_id ==
           original.codec_parameters.get()->codec_id);
-    const auto original_count = DecodeCount(original, source.packets);
+    // MPEG-TS keeps the AAC packets and does not carry MP4's trim metadata.
+    const bool decode_padding =
+        mpegts && stream->codecpar->codec_id == AV_CODEC_ID_AAC;
+    const auto original_count =
+        DecodeCount(original, source.packets, decode_padding);
     REQUIRE(original_count > 0);
     CHECK(DecodeCount(recorded, packets) == original_count);
     const auto first_original = std::find_if(
@@ -337,10 +343,11 @@ TEST_CASE("Recorder writes independently decodable fragmented MP4",
   CHECK_FALSE(recorder.timestamp_mapping());
 }
 
-TEST_CASE("Recorder copies MP4-compatible audio and transcodes A-law to AAC",
+TEST_CASE("Recorder transcodes PCM audio only where the container requires it",
           "[recorder][integration][audio]") {
   const bool alaw = GENERATE(false, true);
   const bool hls = GENERATE(false, true);
+  const bool transcode = alaw || hls;
   constexpr int kSamplesPerPacket = 160;
   constexpr int kPackets = 7;
   constexpr int kSampleRate = 8000;
@@ -390,7 +397,7 @@ TEST_CASE("Recorder copies MP4-compatible audio and transcodes A-law to AAC",
   REQUIRE(input->nb_streams == 1);
   const auto* audio = input->streams[0];
   CHECK(audio->codecpar->codec_id ==
-        (alaw ? AV_CODEC_ID_AAC : AV_CODEC_ID_PCM_S16LE));
+        (transcode ? AV_CODEC_ID_AAC : AV_CODEC_ID_PCM_S16LE));
   CHECK(audio->codecpar->ch_layout.nb_channels == 1);
   ffmpeg::StreamInfo recorded;
   recorded.stream_index = 0;
@@ -401,7 +408,7 @@ TEST_CASE("Recorder copies MP4-compatible audio and transcodes A-law to AAC",
   ffmpeg::Packet packet;
   int result;
   while ((result = av_read_frame(input.get(), packet.get())) >= 0) {
-    if (!alaw) {
+    if (!transcode) {
       REQUIRE(packet->size % source->size == 0);
       CHECK(std::all_of(packet->data, packet->data + packet->size,
                         [](auto byte) { return byte == 0; }));
@@ -416,18 +423,85 @@ TEST_CASE("Recorder copies MP4-compatible audio and transcodes A-law to AAC",
   const auto expected_samples = av_rescale(
       kPackets * kSamplesPerPacket, audio->codecpar->sample_rate, kSampleRate);
   CHECK(samples >= expected_samples);
-  CHECK(samples <= expected_samples + (alaw ? 2048 : 0));
+  CHECK(samples <= expected_samples + (transcode ? 2048 : 0));
 }
 
-TEST_CASE("Recorder writes HLS initialization metadata while recording",
+TEST_CASE("Recorder copies MP3 into MPEG-TS HLS and MP4",
+          "[recorder][integration][audio][hls]") {
+  const bool hls = GENERATE(false, true);
+  constexpr int kSampleRate = 48000;
+  constexpr int kSamplesPerFrame = 1152;
+  constexpr int kFrameBytes = 384;
+  constexpr int kFrames = 8;
+  // MPEG-1 Layer III at 128 kbps, 48 kHz, stereo, without CRC. Zeroed side
+  // information and main data encode silence without a bit reservoir.
+  const std::array<std::uint8_t, 4> header{0xff, 0xfb, 0x94, 0x00};
+
+  ffmpeg::StreamInfo stream;
+  stream.stream_index = 7;
+  stream.time_base = {1, 90000};
+  auto* parameters = stream.codec_parameters.get();
+  parameters->codec_type = AVMEDIA_TYPE_AUDIO;
+  parameters->codec_id = AV_CODEC_ID_MP3;
+  parameters->sample_rate = kSampleRate;
+  av_channel_layout_default(&parameters->ch_layout, 2);
+
+  const OutputDirectory output;
+  const auto path = output.File(hls ? "audio.m3u8" : "audio.mp4");
+  Recorder recorder;
+  REQUIRE(recorder.Start({stream}, RecorderConfig{path}));
+  ffmpeg::Packet source;
+  REQUIRE(av_new_packet(source.get(), kFrameBytes) >= 0);
+  std::fill_n(source->data, source->size, 0);
+  std::copy(header.begin(), header.end(), source->data);
+  source->stream_index = stream.stream_index;
+  source->time_base = stream.time_base;
+  source->duration =
+      av_rescale_q(kSamplesPerFrame, {1, kSampleRate}, stream.time_base);
+  const auto start = av_rescale_q(10, {1, 1}, stream.time_base);
+  for (int i = 0; i < kFrames; ++i) {
+    source->pts = source->dts = start + i * source->duration;
+    REQUIRE(recorder.TrySubmitPacket(source));
+  }
+  recorder.Stop();
+  const auto status = recorder.status();
+  INFO(status.error);
+  REQUIRE(status.state == RecorderState::kStopped);
+  CHECK(status.dropped_packets == 0);
+  const auto mapping = recorder.timestamp_mapping();
+  REQUIRE(mapping);
+  CHECK(av_compare_ts(mapping->origin_pts, mapping->origin_time_base, start,
+                      stream.time_base) == 0);
+
+  const auto input = OpenMedia(path);
+  REQUIRE(input->nb_streams == 1);
+  const auto* audio = input->streams[0];
+  CHECK(audio->codecpar->codec_id == AV_CODEC_ID_MP3);
+  ffmpeg::StreamInfo recorded;
+  recorded.stream_index = 0;
+  recorded.time_base = audio->time_base;
+  recorded.codec_parameters = ffmpeg::CodecParameters(*audio->codecpar);
+  std::vector<ffmpeg::Packet> packets;
+  ffmpeg::Packet packet;
+  int result;
+  while ((result = av_read_frame(input.get(), packet.get())) >= 0) {
+    REQUIRE(packet->size == kFrameBytes);
+    CHECK(std::equal(source->data, source->data + kFrameBytes, packet->data));
+    packets.push_back(packet.Ref());
+    packet.Unref();
+  }
+  REQUIRE(result == AVERROR_EOF);
+  CHECK(DecodeCount(recorded, packets) == kFrames);
+}
+
+TEST_CASE("Recorder publishes MPEG-TS HLS EVENT while recording",
           "[recorder][integration][hls]") {
   const Media media(true, true, "seek_h264_aac.mp4");
   const OutputDirectory output;
   const auto path = output.File("input.m3u8");
   Recorder recorder;
   RecorderConfig config{path};
-  config.hls_init_metadata = {{"manifest", "manifest.fb"},
-                              {"events", "events.fb"}};
+  config.hls_event_playlist = true;
   REQUIRE(recorder.Start(media.streams, config));
   for (const auto& packet : media.packets) {
     REQUIRE(recorder.TrySubmitPacket(packet));
@@ -448,18 +522,15 @@ TEST_CASE("Recorder writes HLS initialization metadata while recording",
   };
   const auto live_playlist = read_playlist(path);
   CHECK(live_playlist.find("#EXT-X-TARGETDURATION:5\n") != std::string::npos);
-  CHECK(live_playlist.find("#EXT-X-MAP:URI=\"input_init.mp4\"") !=
-        std::string::npos);
+  CHECK(live_playlist.find("#EXT-X-MAP") == std::string::npos);
+  CHECK(live_playlist.find("input_00000.ts") != std::string::npos);
   CHECK(live_playlist.find("#EXT-X-PLAYLIST-TYPE:EVENT") != std::string::npos);
   CHECK(live_playlist.find("#EXT-X-ENDLIST") == std::string::npos);
   CHECK(live_playlist.find("#EXT-X-STREAM-INF") == std::string::npos);
   CHECK_FALSE(fs::exists(fs::u8path(output.File("input_media.m3u8"))));
-  const auto init = OpenMedia(output.File("input_init.mp4"));
-  for (const auto& [key, value] : config.hls_init_metadata) {
-    const auto* entry = av_dict_get(init->metadata, key.c_str(), nullptr, 0);
-    REQUIRE(entry);
-    CHECK(entry->value == value);
-  }
+  CHECK_FALSE(fs::exists(fs::u8path(output.File("input_init.mp4"))));
+  const auto segment = OpenMedia(output.File("input_00000.ts"));
+  CHECK(std::string(segment->iformat->name) == "mpegts");
 
   recorder.Stop();
   INFO(recorder.status().error);
@@ -470,9 +541,6 @@ TEST_CASE("Recorder writes HLS initialization metadata while recording",
   CheckRecording(path, media, &*mapping);
 
   config.path = output.File("invalid.mp4");
-  CHECK_THROWS_AS(recorder.Start(media.streams, config), std::invalid_argument);
-  config.path = path;
-  config.hls_init_metadata["events"] = std::string("events\0.fb", 10);
   CHECK_THROWS_AS(recorder.Start(media.streams, config), std::invalid_argument);
 }
 
@@ -522,8 +590,9 @@ TEST_CASE("Recorder packages H265 and per-frame SEI into HLS VOD",
                              std::istreambuf_iterator<char>());
   CHECK(playlist.find("#EXT-X-PLAYLIST-TYPE:VOD") != std::string::npos);
   CHECK(playlist.find("#EXT-X-ENDLIST") != std::string::npos);
-  CHECK(playlist.find("URI=\"record_init.mp4\"") != std::string::npos);
-  CHECK(playlist.find("record_00001.m4s") == std::string::npos);
+  CHECK(playlist.find("#EXT-X-MAP") == std::string::npos);
+  CHECK(playlist.find("record_00000.ts") != std::string::npos);
+  CHECK(playlist.find("record_00001.ts") == std::string::npos);
 
   const auto input = OpenMedia(path);
   const auto video =
@@ -536,9 +605,11 @@ TEST_CASE("Recorder packages H265 and per-frame SEI into HLS VOD",
     if (packet->stream_index == video) {
       REQUIRE(index < video_packets.size());
       const auto& expected = *video_packets[index++];
-      REQUIRE(packet->size == expected->size);
-      CHECK(std::equal(expected->data, expected->data + expected->size,
-                       packet->data));
+      // MPEG-TS carries Annex B, so AVCC length prefixes may change. Check
+      // the complete SEI NAL contents and their association with each frame.
+      CHECK(std::search(packet->data, packet->data + packet->size,
+                        expected->data + 4,
+                        expected->data + 26) != packet->data + packet->size);
     }
     packet.Unref();
   }
@@ -629,6 +700,52 @@ TEST_CASE("Recorder preserves raw AAC without AudioSpecificConfig",
   CHECK(audio_packets.size() == audio_count);
   REQUIRE(audio_count > 0);
   CheckRecording(path, original);
+}
+
+TEST_CASE("Recorder writes decodable MPEG-TS from raw AAC without config",
+          "[recorder][integration][raw-aac][hls]") {
+  const Media media(true, true);
+  auto streams = media.streams;
+  for (auto& stream : streams) {
+    auto* parameters = stream.codec_parameters.get();
+    if (parameters->codec_id != AV_CODEC_ID_AAC) continue;
+    REQUIRE(parameters->extradata_size > 0);
+    av_freep(&parameters->extradata);
+    parameters->extradata_size = 0;
+    parameters->profile = AV_PROFILE_UNKNOWN;
+  }
+
+  const OutputDirectory output;
+  const auto path = output.File("raw-aac.m3u8");
+  Recorder recorder;
+  REQUIRE(recorder.Start(streams, RecorderConfig{path}));
+  for (const auto& packet : media.packets)
+    REQUIRE(recorder.TrySubmitPacket(packet));
+  recorder.Stop();
+  const auto status = recorder.status();
+  INFO(status.error);
+  REQUIRE(status.state == RecorderState::kStopped);
+  CHECK(status.dropped_packets == 0);
+
+  const auto recorded = OpenMedia(path);
+  ffmpeg::StreamInfo audio;
+  audio.stream_index = av_find_best_stream(recorded.get(), AVMEDIA_TYPE_AUDIO,
+                                           -1, -1, nullptr, 0);
+  REQUIRE(audio.stream_index >= 0);
+  audio.time_base = recorded->streams[audio.stream_index]->time_base;
+  const auto* parameters = recorded->streams[audio.stream_index]->codecpar;
+  CHECK(parameters->codec_id == AV_CODEC_ID_AAC);
+  audio.codec_parameters = ffmpeg::CodecParameters(*parameters);
+  std::vector<ffmpeg::Packet> packets;
+  ffmpeg::Packet packet;
+  int result;
+  while ((result = av_read_frame(recorded.get(), packet.get())) >= 0) {
+    if (packet->stream_index == audio.stream_index)
+      packets.push_back(packet.Ref());
+    packet.Unref();
+  }
+  REQUIRE(result == AVERROR_EOF);
+  CHECK(DecodeCount(audio, packets) > 0);
 }
 
 TEST_CASE("Recorder converts ADTS AAC into decodable fragmented MP4",

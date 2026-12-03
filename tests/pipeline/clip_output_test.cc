@@ -244,6 +244,27 @@ TEST_CASE("ClipOutput maps delayed events to historical output GOPs",
   CheckClip(directory.File("history.mp4"), media);
 }
 
+TEST_CASE("ClipOutput writes HLS clips with MPEG-TS segments",
+          "[clip][integration][hls]") {
+  const Directory directory;
+  const auto media = Source();
+  ClipConfig config;
+  config.enabled = true;
+  ClipOutput output(config);
+  output.Start(media.streams);
+  output.SetGeneration(1);
+  Feed(output, media, 1);
+  output.SubmitClip(Request(directory.File("history.m3u8")));
+  output.Stop();
+  REQUIRE(fs::exists(fs::u8path(directory.File("history_00000.ts"))));
+  const Media clip(directory.File("history.m3u8"));
+  REQUIRE(clip.streams.size() == 2);
+  for (const auto& stream : clip.streams) {
+    CHECK(av_cmp_q(stream.time_base, AVRational{1, 90000}) == 0);
+    CHECK(Decode(stream, clip.packets) > 0);
+  }
+}
+
 TEST_CASE("ClipOutput shortens pre-roll to the first available keyframe",
           "[clip][integration][history]") {
   const Directory directory;
