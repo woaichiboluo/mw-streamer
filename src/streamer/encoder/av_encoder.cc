@@ -26,6 +26,7 @@ extern "C" {
 #include "mw/streamer/ffmpeg/error.h"
 #include "mw/streamer/platform/blocking_queue.h"
 #include "mw/streamer/platform/thread.h"
+#include "streamer/encoder/video_encoder_setup.h"
 #include "streamer/ffmpeg/audio_frame_adapter.h"
 #include "streamer/ffmpeg/sei_packet.h"
 #include "streamer/performance/latency.h"
@@ -50,7 +51,9 @@ struct EncoderSei {
   std::vector<std::vector<std::uint8_t>> messages;
 };
 
-void AttachEncoderSei(AVCodecContext& context, ffmpeg::Frame& frame) {
+}  // namespace
+
+void internal::AttachEncoderSei(AVCodecContext& context, ffmpeg::Frame& frame) {
   if (!SupportsSei(context.codec_id)) return;
   const auto messages = frame.GetSei();
   if (messages.empty()) return;
@@ -79,11 +82,12 @@ void AttachEncoderSei(AVCodecContext& context, ffmpeg::Frame& frame) {
   av_frame_remove_side_data(frame.get(), AV_FRAME_DATA_SEI_UNREGISTERED);
 }
 
-void WriteEncoderSei(const AVCodecContext& context, ffmpeg::Packet& packet) {
+void internal::WriteEncoderSei(const AVCodecContext& context,
+                               ffmpeg::Packet& packet) {
   const auto* opaque = packet->opaque_ref;
   if (!opaque || av_buffer_get_opaque(opaque) != &encoder_sei_marker) return;
   const auto& sei = *reinterpret_cast<const EncoderSei*>(opaque->data);
-  internal::WriteSei(packet, context, sei.messages);
+  WriteSei(packet, context, sei.messages);
   auto* original =
       sei.original_opaque ? av_buffer_ref(sei.original_opaque) : nullptr;
   if (sei.original_opaque && !original) throw std::bad_alloc();
@@ -91,14 +95,15 @@ void WriteEncoderSei(const AVCodecContext& context, ffmpeg::Packet& packet) {
   packet->opaque_ref = original;
 }
 
-void ValidateTiming(const ffmpeg::Frame& frame) {
+void internal::ValidateTiming(const ffmpeg::Frame& frame) {
   if (frame->pts == AV_NOPTS_VALUE || frame->time_base.num <= 0 ||
       frame->time_base.den <= 0 || frame->duration < 0) {
     throw std::invalid_argument("编码输入需要有效的 PTS、时间基和非负时长");
   }
 }
 
-ffmpeg::Frame InTimeBase(const ffmpeg::Frame& frame, AVRational time_base) {
+ffmpeg::Frame internal::FrameInTimeBase(const ffmpeg::Frame& frame,
+                                        AVRational time_base) {
   auto result = frame.Ref();
   result->pts = av_rescale_q(frame->pts, frame->time_base, time_base);
   result->duration = av_rescale_q(frame->duration, frame->time_base, time_base);
@@ -111,6 +116,8 @@ ffmpeg::Frame InTimeBase(const ffmpeg::Frame& frame, AVRational time_base) {
   }
   return result;
 }
+
+namespace {
 
 bool ReservedOption(std::string_view key) {
   constexpr std::string_view reserved[] = {
@@ -275,8 +282,10 @@ void ConfigureHardware(AVCodecContext& context,
       "初始化硬件编码帧描述");
 }
 
-ffmpeg::Frame PrepareVideoFrame(const AVCodecContext& context,
-                                const ffmpeg::Frame& source) {
+}  // namespace
+
+ffmpeg::Frame internal::PrepareVideoFrame(const AVCodecContext& context,
+                                          const ffmpeg::Frame& source) {
   const auto* codec = &context;
   const auto* frame = source.get();
   if (!frame || !frame->data[0] || frame->width != codec->width ||
@@ -318,6 +327,8 @@ ffmpeg::Frame PrepareVideoFrame(const AVCodecContext& context,
   return result;
 }
 
+namespace {
+
 const AVCodec* FindEncoder(const std::string& name, AVMediaType type) {
   const auto* codec = avcodec_find_encoder_by_name(name.c_str());
   if (!codec)
@@ -329,15 +340,15 @@ const AVCodec* FindEncoder(const std::string& name, AVMediaType type) {
 }
 
 void OpenCodec(AVCodecContext& context, ffmpeg::AvDictionary& options,
-               bool measure_latency) {
+               bool copy_opaque) {
 #if defined(AV_CODEC_FLAG_COPY_OPAQUE) && \
     defined(AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE)
-  if ((measure_latency || SupportsSei(context.codec_id)) &&
+  if ((copy_opaque || SupportsSei(context.codec_id)) &&
       (context.codec->capabilities & AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE)) {
     context.flags |= AV_CODEC_FLAG_COPY_OPAQUE;
   }
 #else
-  (void)measure_latency;
+  (void)copy_opaque;
 #endif
   // Preserve independent parameter sets for downstream track initialization.
   context.flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
@@ -354,9 +365,14 @@ void OpenCodec(AVCodecContext& context, ffmpeg::AvDictionary& options,
                                 unused->key);
 }
 
-std::unique_ptr<ffmpeg::CodecContext> OpenVideo(
+}  // namespace
+
+std::unique_ptr<ffmpeg::CodecContext> internal::OpenVideoEncoder(
     const AvEncoderConfig& config, const ffmpeg::HwDeviceContext& device,
-    bool measure_latency) {
+    bool copy_opaque) {
+  if (config.fps.num <= 0 || config.fps.den <= 0) {
+    throw std::invalid_argument("AvEncoder 视频帧率无效");
+  }
   const auto* pixel = av_pix_fmt_desc_get(config.video_pixel_format);
   if (config.width <= 0 || config.height <= 0 || !pixel ||
       (pixel->flags & AV_PIX_FMT_FLAG_HWACCEL) || config.gop_size < 0 ||
@@ -378,9 +394,11 @@ std::unique_ptr<ffmpeg::CodecContext> OpenVideo(
   ffmpeg::AvDictionary options;
   CopyOptions(config.video_options, options);
   ConfigureRateControl(config, options);
-  OpenCodec(*context, options, measure_latency);
+  OpenCodec(*context, options, copy_opaque);
   return owned;
 }
+
+namespace {
 
 std::unique_ptr<ffmpeg::CodecContext> OpenAudio(const AvEncoderConfig& config,
                                                 bool measure_latency) {
@@ -487,14 +505,11 @@ class AvEncoder::Impl final {
       if (!video && !audio) {
         throw std::invalid_argument("AvEncoder 需要至少一条轨道");
       }
-      if (video && (config.fps.num <= 0 || config.fps.den <= 0)) {
-        throw std::invalid_argument("AvEncoder 视频帧率无效");
-      }
       if (video) {
         session->video_latency.Start(PerformanceStage::kEncoderVideo, this,
                                      kVideoIndex);
-        session->video =
-            OpenVideo(config, device_, session->video_latency.enabled());
+        session->video = internal::OpenVideoEncoder(
+            config, device_, session->video_latency.enabled());
         streams.push_back(ffmpeg::StreamInfo::FromCodecContext(
             *session->video->get(), kVideoIndex));
       }
@@ -605,7 +620,7 @@ class AvEncoder::Impl final {
                    av_channel_layout_compare(
                        &frame->ch_layout, &config.audio_channel_layout) != 0))
       throw std::invalid_argument("编码音频内容或格式不匹配");
-    ValidateTiming(frame);
+    internal::ValidateTiming(frame);
     auto& track = video ? video_ : audio_;
     if (track.frames->Size() >= kFrameCapacity) {
       if (!track.backpressured) {
@@ -708,7 +723,7 @@ class AvEncoder::Impl final {
       if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) return result;
       ffmpeg::FfmpegException::throwIfError(result, "avcodec_receive_packet");
       Latency(index).Complete(packet->opaque_ref);
-      if (index == kVideoIndex) WriteEncoderSei(context, packet);
+      if (index == kVideoIndex) internal::WriteEncoderSei(context, packet);
       packet->stream_index = index;
       packet->time_base = context.time_base;
       MW_LOG_TRACE("streamer",
@@ -722,11 +737,11 @@ class AvEncoder::Impl final {
     }
   }
   void Encode(AVCodecContext& context, const ffmpeg::Frame& frame, int index) {
-    auto submitted = InTimeBase(frame, context.time_base);
+    auto submitted = internal::FrameInTimeBase(frame, context.time_base);
     if (context.codec_type == AVMEDIA_TYPE_VIDEO) {
       submitted->pict_type = AV_PICTURE_TYPE_NONE;
       submitted->pkt_dts = AV_NOPTS_VALUE;
-      AttachEncoderSei(context, submitted);
+      internal::AttachEncoderSei(context, submitted);
     }
 #ifdef AV_CODEC_FLAG_COPY_OPAQUE
     if (context.flags & AV_CODEC_FLAG_COPY_OPAQUE) {
@@ -770,7 +785,8 @@ class AvEncoder::Impl final {
   }
   void Video(const ffmpeg::Frame* frame) {
     if (frame) {
-      const auto prepared = PrepareVideoFrame(*session_->video->get(), *frame);
+      const auto prepared =
+          internal::PrepareVideoFrame(*session_->video->get(), *frame);
       Encode(*session_->video->get(), prepared, kVideoIndex);
     } else {
       DrainCodec(*session_->video->get(), kVideoIndex);
