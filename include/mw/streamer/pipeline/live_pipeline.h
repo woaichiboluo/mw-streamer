@@ -116,6 +116,11 @@ class MW_STREAMER_API LivePipeline final {
   // reconnects may discard old queued processing data. See Scheduler's filter
   // contract for reset ordering. Reset callback exceptions fail the session.
   AvMediaFilter& media_filter();
+  // With input.video_replay_cache_bytes enabled, synchronously replay a source
+  // video frame delivered to the business filter. Call on the video callback
+  // thread only. Frame indices within a generation advance strictly forward.
+  ffmpeg::Frame ReplayVideoFrame(std::uint64_t generation,
+                                 std::uint64_t frame_index);
 
   // Forward output registration to Remuxer. Control calls must be serialized
   // with lifecycle calls; dynamic additions during a running session work as

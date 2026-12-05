@@ -13,6 +13,7 @@
 #include "mw/streamer/ffmpeg/error.h"
 #include "mw/streamer/platform/blocking_queue.h"
 #include "mw/streamer/platform/thread.h"
+#include "streamer/decoder/video_decoder_setup.h"
 #include "streamer/ffmpeg/source_packet.h"
 #include "streamer/performance/latency.h"
 
@@ -79,7 +80,78 @@ AVPixelFormat AlphaFormat(AVPixelFormat format) {
   }
 }
 
+void ConfigureDevice(AVCodecContext& context,
+                     const ffmpeg::HwDeviceContext& device) {
+  const auto* native =
+      reinterpret_cast<const AVHWDeviceContext*>(device.get()->data);
+  if (native->type != AV_HWDEVICE_TYPE_CUDA) {
+    throw std::invalid_argument("AvDecoder 硬解只支持 CUDA 设备");
+  }
+  for (int index = 0;; ++index) {
+    const auto* supported = avcodec_get_hw_config(context.codec, index);
+    if (!supported) {
+      throw std::invalid_argument("AvDecoder 指定解码器不支持 CUDA 设备");
+    }
+    if (supported->device_type == AV_HWDEVICE_TYPE_CUDA &&
+        supported->pix_fmt == AV_PIX_FMT_CUDA &&
+        (supported->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+      break;
+    }
+  }
+  context.hw_device_ctx = av_buffer_ref(device.get());
+  if (!context.hw_device_ctx) throw std::bad_alloc();
+  context.get_format = HardwareFormat;
+  if (context.thread_count == 0) context.thread_count = 2;
+}
+
 }  // namespace
+
+ffmpeg::CodecContext internal::OpenDecoder(
+    const ffmpeg::StreamInfo& stream, const AvDecoderConfig& config,
+    const ffmpeg::HwDeviceContext* device, bool copy_opaque) {
+  if (config.thread_count < 0) {
+    throw std::invalid_argument("AvDecoder 线程数不能为负");
+  }
+  ffmpeg::CodecContext owned(FindDecoder(stream, config, device));
+  auto* context = owned.get();
+  ffmpeg::FfmpegException::throwIfError(
+      avcodec_parameters_to_context(context, stream.codec_parameters.get()),
+      "avcodec_parameters_to_context");
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+  if (config.retain_source_packet || copy_opaque)
+    context->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+#else
+  (void)copy_opaque;
+  if (config.retain_source_packet) {
+    throw std::invalid_argument("当前 FFmpeg 不支持关联解码帧与来源包");
+  }
+#endif
+  context->pkt_timebase = stream.time_base;
+  context->thread_count = config.thread_count;
+  if (context->codec_type == AVMEDIA_TYPE_VIDEO) {
+    if (stream.decoder_frame_rate.num > 0 &&
+        stream.decoder_frame_rate.den > 0) {
+      context->framerate = stream.decoder_frame_rate;
+    }
+    if (stream.sample_aspect_ratio.num > 0 &&
+        stream.sample_aspect_ratio.den > 0) {
+      context->sample_aspect_ratio = stream.sample_aspect_ratio;
+    }
+    const auto alpha = stream.metadata.find("alpha_mode");
+    if (alpha != stream.metadata.end() && !alpha->second.empty() &&
+        alpha->second.front() == '1') {
+      context->pix_fmt = AlphaFormat(context->pix_fmt);
+    }
+    if (device && device->get()) ConfigureDevice(*context, *device);
+  }
+  if ((context->codec->capabilities & AV_CODEC_CAP_HARDWARE) &&
+      !context->hw_device_ctx) {
+    throw std::invalid_argument("AvDecoder 硬件解码器需要外部设备上下文");
+  }
+  ffmpeg::FfmpegException::throwIfError(
+      avcodec_open2(context, context->codec, nullptr), "avcodec_open2");
+  return owned;
+}
 
 class AvDecoder::Impl final {
  public:
@@ -87,55 +159,10 @@ class AvDecoder::Impl final {
        const ffmpeg::HwDeviceContext* device = nullptr)
       : stream_(stream),
         config_(std::move(config)),
-        context_(FindDecoder(stream, config_, device)),
+        context_(OpenContext(device)),
         packets_(config_.packet_capacity),
         frames_(config_.frame_capacity) {
-    if (config_.packet_capacity == 0 || config_.frame_capacity == 0 ||
-        config_.thread_count < 0) {
-      throw std::invalid_argument("AvDecoder 缓存容量必须为正，线程数不能为负");
-    }
-    auto* context = context_.get();
-    ffmpeg::FfmpegException::throwIfError(
-        avcodec_parameters_to_context(context, stream_.codec_parameters.get()),
-        "avcodec_parameters_to_context");
-    const bool video = context->codec_type == AVMEDIA_TYPE_VIDEO;
-    latency_.Start(video ? PerformanceStage::kDecoderVideo
-                         : PerformanceStage::kDecoderAudio,
-                   this, stream_.stream_index);
-#ifdef AV_CODEC_FLAG_COPY_OPAQUE
-    if (config_.retain_source_packet || latency_.enabled())
-      context->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
-#else
-    if (config_.retain_source_packet) {
-      throw std::invalid_argument("当前 FFmpeg 不支持关联解码帧与来源包");
-    }
-#endif
-    context->pkt_timebase = stream_.time_base;
-    context->thread_count = config_.thread_count;
-    if (context->codec_type == AVMEDIA_TYPE_VIDEO) {
-      if (stream_.decoder_frame_rate.num > 0 &&
-          stream_.decoder_frame_rate.den > 0) {
-        context->framerate = stream_.decoder_frame_rate;
-      }
-      if (stream_.sample_aspect_ratio.num > 0 &&
-          stream_.sample_aspect_ratio.den > 0) {
-        context->sample_aspect_ratio = stream_.sample_aspect_ratio;
-      }
-      const auto alpha = stream_.metadata.find("alpha_mode");
-      if (alpha != stream_.metadata.end() && !alpha->second.empty() &&
-          alpha->second.front() == '1') {
-        context->pix_fmt = AlphaFormat(context->pix_fmt);
-      }
-    }
-    if (device && device->get() && context->codec_type == AVMEDIA_TYPE_VIDEO) {
-      ConfigureDevice(*device);
-    }
-    if ((context->codec->capabilities & AV_CODEC_CAP_HARDWARE) &&
-        !context->hw_device_ctx) {
-      throw std::invalid_argument("AvDecoder 硬件解码器需要外部设备上下文");
-    }
-    ffmpeg::FfmpegException::throwIfError(
-        avcodec_open2(context, context->codec, nullptr), "avcodec_open2");
+    const auto* context = context_.get();
     MW_LOG_DEBUG(
         "streamer",
         "AvDecoder 配置: instance={} stream={} codec={} type={} "
@@ -250,29 +277,18 @@ class AvDecoder::Impl final {
   }
 
  private:
-  void ConfigureDevice(const ffmpeg::HwDeviceContext& device) {
-    const auto* native =
-        reinterpret_cast<const AVHWDeviceContext*>(device.get()->data);
-    if (native->type != AV_HWDEVICE_TYPE_CUDA) {
-      throw std::invalid_argument("AvDecoder 硬解只支持 CUDA 设备");
+  ffmpeg::CodecContext OpenContext(const ffmpeg::HwDeviceContext* device) {
+    if (config_.packet_capacity == 0 || config_.frame_capacity == 0 ||
+        config_.thread_count < 0) {
+      throw std::invalid_argument("AvDecoder 缓存容量必须为正，线程数不能为负");
     }
-    auto* context = context_.get();
-    for (int index = 0;; ++index) {
-      const auto* supported = avcodec_get_hw_config(context->codec, index);
-      if (!supported) {
-        throw std::invalid_argument("AvDecoder 指定解码器不支持 CUDA 设备");
-      }
-      if (supported->device_type == AV_HWDEVICE_TYPE_CUDA &&
-          supported->pix_fmt == AV_PIX_FMT_CUDA &&
-          (supported->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
-        break;
-      }
-    }
-    context->hw_device_ctx = av_buffer_ref(device.get());
-    if (!context->hw_device_ctx) throw std::bad_alloc();
-    context->get_format = HardwareFormat;
-    context->thread_count =
-        config_.thread_count == 0 ? 2 : config_.thread_count;
+    stream_.Validate();
+    const bool video =
+        stream_.codec_parameters.get()->codec_type == AVMEDIA_TYPE_VIDEO;
+    latency_.Start(video ? PerformanceStage::kDecoderVideo
+                         : PerformanceStage::kDecoderAudio,
+                   this, stream_.stream_index);
+    return internal::OpenDecoder(stream_, config_, device, latency_.enabled());
   }
 
   enum class InputKind { kPacket, kEof, kReset };
@@ -384,6 +400,7 @@ class AvDecoder::Impl final {
       std::optional<Input> pending;
       std::int64_t next_pts = AV_NOPTS_VALUE;
       std::uint64_t generation = 0;
+      std::uint64_t video_frame_index = 0;
       for (;;) {
         {
           std::lock_guard<std::mutex> lock(mutex_);
@@ -424,6 +441,8 @@ class AvDecoder::Impl final {
             frame->pts = frame->best_effort_timestamp;
             frame->time_base = stream_.time_base;
             frame.source_generation_ = generation;
+            if (context_.get()->codec_type == AVMEDIA_TYPE_VIDEO)
+              frame.source_frame_index_ = video_frame_index++;
             next_pts = FrameEndPts(frame);
             if (!Emit({AvDecoderReadStatus::kFrame, std::move(frame),
                        stream_.stream_index, stream_.time_base, AV_NOPTS_VALUE,
@@ -454,6 +473,7 @@ class AvDecoder::Impl final {
           drained = false;
           next_pts = AV_NOPTS_VALUE;
           generation = input.generation;
+          video_frame_index = 0;
           continue;
         }
         // EOF is ordered behind all submitted packets. After a drain the codec
@@ -530,6 +550,7 @@ class AvDecoder::Impl final {
   const ffmpeg::StreamInfo stream_;
   const AvDecoderConfig config_;
   OnError on_error_;
+  internal::StageLatency latency_;
   ffmpeg::CodecContext context_;
   mutable std::mutex mutex_;
   bool stopping_ = false;
@@ -537,7 +558,6 @@ class AvDecoder::Impl final {
   std::exception_ptr error_;
   BlockingQueue<Input> packets_;
   BlockingQueue<AvDecoderReadResult> frames_;
-  internal::StageLatency latency_;
   Thread worker_;
 };
 

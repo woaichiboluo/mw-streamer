@@ -21,6 +21,7 @@ AvMediaSourceConfig MakeSourceConfig(OfflinePipelineConfig config) {
   source.proxy.max_retries = 0;
   source.video_decoder = std::move(config.video_decoder);
   source.audio_decoder = std::move(config.audio_decoder);
+  source.video_replay_cache_bytes = config.video_replay_cache_bytes;
   return source;
 }
 
@@ -70,6 +71,10 @@ class OfflinePipeline::Impl final {
   AvMediaFilter& media_filter() {
     CheckStopped();
     return filter_;
+  }
+  ffmpeg::Frame ReplayVideoFrame(std::uint64_t generation,
+                                 std::uint64_t frame_index) {
+    return source_.ReplayVideoFrame(generation, frame_index);
   }
   void SetOnInputPacket(OnPacket callback) {
     CheckStopped();
@@ -315,6 +320,10 @@ OfflinePipeline::OfflinePipeline(const ffmpeg::HwDeviceContext& device,
     : impl_(std::make_unique<Impl>(device, std::move(config))) {}
 OfflinePipeline::~OfflinePipeline() = default;
 AvMediaFilter& OfflinePipeline::media_filter() { return impl_->media_filter(); }
+ffmpeg::Frame OfflinePipeline::ReplayVideoFrame(std::uint64_t generation,
+                                                std::uint64_t frame_index) {
+  return impl_->ReplayVideoFrame(generation, frame_index);
+}
 void OfflinePipeline::SetOnInputPacket(OnPacket callback) {
   impl_->SetOnInputPacket(std::move(callback));
 }

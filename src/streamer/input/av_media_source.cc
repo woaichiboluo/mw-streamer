@@ -13,6 +13,7 @@
 #include "mw/streamer/ffmpeg/error.h"
 #include "mw/streamer/platform/thread.h"
 #include "mw/streamer/platform/wait_signal.h"
+#include "streamer/input/source_video_replay.h"
 
 namespace mw::streamer {
 namespace {
@@ -63,6 +64,14 @@ class AvMediaSource::Impl final {
     ValidateDecoderConfig(config_.video_decoder);
     ValidateDecoderConfig(config_.audio_decoder);
     if (device) device_ = device->Ref();
+    if (config_.video_replay_cache_bytes > 0) {
+      const auto replay_device =
+          device_ ? device_->Ref()
+                  : ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCpu);
+      replay_ = std::make_unique<internal::SourceVideoReplay>(
+          replay_device, config_.video_decoder,
+          config_.video_replay_cache_bytes);
+    }
     proxy_.SetOnStateChanged([this](const AvInputProxyStatus& status) {
       {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -133,6 +142,7 @@ class AvMediaSource::Impl final {
       audio_eof_ = false;
       final_eof_submitted_ = false;
     }
+    if (replay_) replay_->Start();
     NotifyReadSignal();
     MW_LOG_INFO("streamer", "AvMediaSource [{}] 启动: loop={}",
                 static_cast<const void*>(this), config_.proxy.loop);
@@ -184,6 +194,14 @@ class AvMediaSource::Impl final {
     std::lock_guard<std::mutex> lock(mutex_);
     return status_;
   }
+  ffmpeg::Frame ReplayVideoFrame(std::uint64_t generation,
+                                 std::uint64_t frame_index) {
+    if (!replay_) throw std::logic_error("AvMediaSource 未启用视频回放缓存");
+    return replay_->Decode(generation, frame_index);
+  }
+  void RetireVideoReplayThrough(std::uint64_t generation) {
+    if (replay_) replay_->Retire(generation);
+  }
   std::shared_ptr<const AvInputInfo> info() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return status_.info;
@@ -202,6 +220,7 @@ class AvMediaSource::Impl final {
     NotifyReadSignal();
     proxy_.RequestStop();
     if (session) session->RequestStop();
+    if (replay_) replay_->CloseInput();
     if (requested) {
       MW_LOG_DEBUG("streamer", "AvMediaSource [{}] 请求停止",
                    static_cast<const void*>(this));
@@ -210,6 +229,7 @@ class AvMediaSource::Impl final {
   void Stop() noexcept {
     RequestStop();
     worker_.Join();
+    if (replay_) replay_->Clear();
   }
 
  private:
@@ -257,6 +277,7 @@ class AvMediaSource::Impl final {
     NotifyReadSignal();
     // A failed track must also release delivery blocked on the other track.
     StopDecoders();
+    if (replay_) replay_->RequestStop();
     proxy_.RequestStop();
   }
 
@@ -493,6 +514,7 @@ class AvMediaSource::Impl final {
       status_.generation = session->generation;
     }
     if (reopened) {
+      if (replay_) replay_->Finish(session->generation - 1);
       // Every reopened input starts a new generation, including normal loops.
       // Wake observers before either blocking Reset submission. Queued frames
       // and EOF retain their own generation until consumers reach new input.
@@ -503,6 +525,7 @@ class AvMediaSource::Impl final {
     }
     session->dispatched_info = result.info;
     if (result.status == AvInputReadStatus::kEof) {
+      if (replay_ && session->video) replay_->Finish(session->generation);
       if (!SubmitControl(*session, false)) return false;
       MW_LOG_DEBUG("streamer", "AvMediaSource [{}] 已分发源 EOF: loop={}",
                    static_cast<const void*>(this), config_.proxy.loop);
@@ -512,16 +535,19 @@ class AvMediaSource::Impl final {
       }
     } else {
       result.packet->source_generation_ = session->generation;
-      auto* decoder = result.packet->get()->stream_index ==
-                              session->description->video_stream_index
-                          ? session->video.get()
-                          : session->audio.get();
+      const bool video = result.packet->get()->stream_index ==
+                         session->description->video_stream_index;
+      auto* decoder = video ? session->video.get() : session->audio.get();
       if (!decoder)
         throw std::logic_error("AvMediaSource Packet 缺少对应 Decoder");
       if (on_packet_) {
         on_packet_(*result.packet);
         CheckFailure();
         if (Stopping()) return false;
+      }
+      if (replay_ && video) {
+        replay_->Push(session->generation, decoder->stream_info(),
+                      *result.packet);
       }
       if (!decoder->PushPacket(*result.packet)) {
         CheckFailure();
@@ -617,6 +643,7 @@ class AvMediaSource::Impl final {
 
   AvMediaSourceConfig config_;
   std::optional<ffmpeg::HwDeviceContext> device_;
+  std::unique_ptr<internal::SourceVideoReplay> replay_;
   AvInputProxy proxy_;
   mutable std::mutex mutex_;
   std::condition_variable changed_;
@@ -660,6 +687,13 @@ AvDecoderReadResult AvMediaSource::TryReadVideo() {
 }
 AvDecoderReadResult AvMediaSource::TryReadAudio() {
   return impl_->ReadFrame(false);
+}
+ffmpeg::Frame AvMediaSource::ReplayVideoFrame(std::uint64_t generation,
+                                              std::uint64_t frame_index) {
+  return impl_->ReplayVideoFrame(generation, frame_index);
+}
+void AvMediaSource::RetireVideoReplayThrough(std::uint64_t generation) {
+  impl_->RetireVideoReplayThrough(generation);
 }
 AvMediaSourceStatus AvMediaSource::status() const { return impl_->status(); }
 std::shared_ptr<const AvInputInfo> AvMediaSource::info() const {

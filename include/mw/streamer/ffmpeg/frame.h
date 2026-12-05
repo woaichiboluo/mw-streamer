@@ -15,7 +15,7 @@ extern "C" {
 
 namespace mw::streamer {
 class AvDecoder;
-}
+}  // namespace mw::streamer
 
 namespace mw::streamer::ffmpeg {
 
@@ -41,6 +41,8 @@ class MW_STREAMER_API Frame final {
   Frame Ref() const;
   // Generation of the decoded source frame, if present.
   std::optional<std::uint64_t> source_generation() const noexcept;
+  // Zero-based video decoder output index within the source generation.
+  std::optional<std::uint64_t> source_frame_index() const noexcept;
   void CopyPropertiesFrom(const Frame& source);
   void ClearCrop() noexcept;
 
@@ -67,6 +69,7 @@ class MW_STREAMER_API Frame final {
   friend class ::mw::streamer::AvDecoder;
   AVFrame* frame_ = nullptr;
   std::optional<std::uint64_t> source_generation_;
+  std::optional<std::uint64_t> source_frame_index_;
 };
 
 }  // namespace mw::streamer::ffmpeg

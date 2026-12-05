@@ -1,6 +1,7 @@
 #ifndef MW_STREAMER_INPUT_AV_MEDIA_SOURCE_H_
 #define MW_STREAMER_INPUT_AV_MEDIA_SOURCE_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -19,6 +20,10 @@ struct AvMediaSourceConfig {
   AvInputProxyConfig proxy;
   AvDecoderConfig video_decoder;
   AvDecoderConfig audio_decoder;
+  // Zero disables video replay. A positive value bounds the retained source
+  // video packet bytes across generations. Exhausting the limit fails the
+  // source rather than dropping packets needed by either decoder.
+  std::size_t video_replay_cache_bytes = 0;
 };
 
 enum class AvMediaSourceState {
@@ -115,6 +120,16 @@ class MW_STREAMER_API AvMediaSource final {
   // output. Final Ended requires reading EOF from all present tracks.
   AvDecoderReadResult TryReadVideo();
   AvDecoderReadResult TryReadAudio();
+  // Synchronously replay a previously delivered video frame by its decoder
+  // index within the input generation. Requests within a generation advance
+  // strictly forward. A single replay consumer may run concurrently with
+  // input delivery. Reads wait for the secondary decoder if its frame queue
+  // is empty. Disabled replay, stop, or EOF before the target throws.
+  ffmpeg::Frame ReplayVideoFrame(std::uint64_t generation,
+                                 std::uint64_t frame_index);
+  // Release all replay state through this generation once its consumers have
+  // finished. Serialize with ReplayVideoFrame and Stop.
+  void RetireVideoReplayThrough(std::uint64_t generation);
   AvMediaSourceStatus status() const;
   // Current input generation's description; read results carry their stream
   // index and time base. Returned snapshots outlive the source.
@@ -123,7 +138,8 @@ class MW_STREAMER_API AvMediaSource final {
   // Cooperative cancellation, safe from callbacks; does not join.
   void RequestStop() noexcept;
   // Cancels I/O and queue waits, joins all workers and releases connections.
-  // No callbacks after return. Final Ended/Failed status is retained.
+  // Finish replay calls before Stop. No callbacks after return. Final
+  // Ended/Failed status is retained.
   void Stop() noexcept;
 
  private:

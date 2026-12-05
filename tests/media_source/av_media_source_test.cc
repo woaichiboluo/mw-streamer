@@ -13,6 +13,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -731,6 +732,132 @@ FrameRecord DownloadVideo(const ffmpeg::Frame& gpu) {
     }
   }
   return Record(*planar.get());
+}
+
+TEST_CASE("AvMediaSource rejects replay when disabled",
+          "[av-media-source][video-replay]") {
+  AvMediaSource input(SourceConfig());
+  CHECK_THROWS_AS(input.ReplayVideoFrame(0, 0), std::logic_error);
+}
+
+TEST_CASE("AvMediaSource replays source video in frame order",
+          "[av-media-source][video-replay]") {
+  auto config = SourceConfig();
+  auto type = ffmpeg::HwDeviceType::kCpu;
+  std::size_t generations = 1;
+  std::uint64_t first_target = 0;
+  SECTION("CPU decodes and drains reordered video") {}
+  SECTION("the first request can skip the entire prefetched frame queue") {
+    first_target = 12;
+  }
+  SECTION("replay survives input loops") {
+    config.proxy.loop = true;
+    generations = 2;
+  }
+  SECTION("CUDA shares the primary decoder's device") {
+    type = ffmpeg::HwDeviceType::kCuda;
+  }
+
+  std::optional<ffmpeg::HwDeviceContext> device;
+  try {
+    device.emplace(type);
+  } catch (const ffmpeg::FfmpegException&) {
+    if (type == ffmpeg::HwDeviceType::kCpu) throw;
+    SKIP("CUDA device unavailable");
+  }
+  config.video_decoder.retain_source_packet = true;
+  config.video_replay_cache_bytes = 1024 * 1024;
+  const auto path = SamplePath("h264_cuda_dpb.mp4");
+  const auto native = ReadNative(path);
+  REQUIRE(native.video);
+  const auto expected = DecodeNative(*native.video);
+  REQUIRE(expected.size() > 2);
+  AvMediaSource input(*device, config);
+  REQUIRE(input.Start(path));
+  for (std::size_t generation = 0; generation < generations; ++generation) {
+    CAPTURE(generation);
+    std::uint64_t index = 0;
+    REQUIRE(WaitFor([&] {
+      REQUIRE(input.status().state != AvMediaSourceState::kFailed);
+      const auto original = input.TryReadVideo();
+      if (original.status == AvDecoderReadStatus::kNull) return false;
+      REQUIRE(original.generation == generation);
+      if (original.status == AvDecoderReadStatus::kEof) return true;
+      REQUIRE(original.frame);
+      CHECK(original.frame->source_frame_index() == index);
+      const auto requested = index++;
+      if (requested < first_target || requested == 1) return false;
+
+      const auto copy = input.ReplayVideoFrame(generation, index - 1);
+      CHECK(copy.source_generation() == generation);
+      CHECK(copy.source_frame_index() == index - 1);
+      CHECK(copy->pts == original.frame->get()->pts);
+      CHECK(copy->pkt_dts == original.frame->get()->pkt_dts);
+      CHECK(copy->duration == original.frame->get()->duration);
+      CHECK(av_cmp_q(copy->time_base, original.frame->get()->time_base) == 0);
+      const auto* source_packet = original.frame->GetSourcePacket();
+      const auto* replay_packet = copy.GetSourcePacket();
+      REQUIRE(source_packet);
+      REQUIRE(replay_packet);
+      REQUIRE(source_packet->get()->buf);
+      REQUIRE(replay_packet->get()->buf);
+      CHECK(source_packet->get()->buf->buffer ==
+            replay_packet->get()->buf->buffer);
+      if (type == ffmpeg::HwDeviceType::kCuda) {
+        REQUIRE(copy->format == AV_PIX_FMT_CUDA);
+        REQUIRE(copy->hw_frames_ctx);
+        const auto* frames = reinterpret_cast<const AVHWFramesContext*>(
+            copy->hw_frames_ctx->data);
+        REQUIRE(frames->device_ref);
+        CHECK(frames->device_ref->data == device->get()->data);
+        CheckRecord(DownloadVideo(copy), DownloadVideo(*original.frame));
+      } else {
+        CheckRecord(Record(*copy.get()), Record(*original.frame->get()));
+      }
+      if (index == 3)
+        CHECK_THROWS_AS(input.ReplayVideoFrame(generation, 1),
+                        std::out_of_range);
+      return false;
+    }));
+    CHECK(index == expected.size());
+    CHECK_THROWS_AS(input.ReplayVideoFrame(generation, index),
+                    std::out_of_range);
+    CHECK_THROWS_AS(input.ReplayVideoFrame(generation, index),
+                    std::out_of_range);
+    input.RetireVideoReplayThrough(generation);
+    CHECK_THROWS_AS(input.ReplayVideoFrame(generation, 0), std::out_of_range);
+  }
+  input.Stop();
+}
+
+TEST_CASE("AvMediaSource drains available replay frames on stop request",
+          "[av-media-source][video-replay]") {
+  auto config = SourceConfig();
+  config.video_decoder.frame_capacity = 1;
+  config.video_decoder.packet_capacity = 1;
+  config.video_replay_cache_bytes = 1024 * 1024;
+  AvMediaSource input(config);
+  REQUIRE(input.Start(SamplePath("h264_cuda_dpb.mp4")));
+  std::optional<ffmpeg::Frame> original;
+  REQUIRE(WaitFor([&] {
+    original = input.TryReadVideo().frame;
+    return original.has_value();
+  }));
+  SECTION("an already delivered frame can still be replayed") {
+    input.RequestStop();
+    const auto copy = input.ReplayVideoFrame(0, 0);
+    CHECK(copy->pts == original->get()->pts);
+  }
+  SECTION("an unavailable target stops waiting for more packets") {
+    auto read = std::async(std::launch::async,
+                           [&] { return input.ReplayVideoFrame(0, 23); });
+    const auto before_stop = read.wait_for(30ms);
+    input.RequestStop();
+    REQUIRE(read.wait_for(5s) == std::future_status::ready);
+    CHECK(before_stop == std::future_status::timeout);
+    CHECK_THROWS_AS(read.get(), std::out_of_range);
+  }
+  input.Stop();
 }
 
 TEST_CASE(

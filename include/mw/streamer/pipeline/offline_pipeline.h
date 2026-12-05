@@ -1,6 +1,8 @@
 #ifndef MW_STREAMER_PIPELINE_OFFLINE_PIPELINE_H_
 #define MW_STREAMER_PIPELINE_OFFLINE_PIPELINE_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -16,6 +18,8 @@ struct OfflinePipelineConfig {
   AvInputConfig input;
   AvDecoderConfig video_decoder;
   AvDecoderConfig audio_decoder;
+  // Zero disables source video replay. See AvMediaSourceConfig for the limit.
+  std::size_t video_replay_cache_bytes = 0;
 };
 
 enum class OfflinePipelineState {
@@ -63,6 +67,11 @@ class MW_STREAMER_API OfflinePipeline final {
   // OnStop. Input/processing failures or cancellation before EOF skip OnReset.
   // OnStop follows a successful OnStart, even after processing/reset failures.
   AvMediaFilter& media_filter();
+  // With video_replay_cache_bytes enabled, synchronously replay a source video
+  // frame delivered to the business filter. Call from OnVideo or the final
+  // OnReset on the consumer thread. Frame indices advance strictly forward.
+  ffmpeg::Frame ReplayVideoFrame(std::uint64_t generation,
+                                 std::uint64_t frame_index);
   // Observes input packets on the source controller, concurrently with filters.
   // Input storage is read-only; Ref() retains it. Exceptions fail the pipeline.
   void SetOnInputPacket(OnPacket callback);

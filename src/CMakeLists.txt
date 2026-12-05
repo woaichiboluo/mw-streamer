@@ -52,6 +52,7 @@ set(MW_STREAMER_SOURCES
     streamer/scheduler/scheduler.cc
     streamer/scheduler/realtime_timing.cc
     streamer/input/av_media_source.cc
+    streamer/input/source_video_replay.cc
     streamer/pipeline/live_pipeline.cc
     streamer/pipeline/remux_pipeline.cc
     streamer/pipeline/remux_audio_probe.cc

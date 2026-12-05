@@ -88,6 +88,7 @@ Frame::Frame(const Frame& other) : Frame() {
   FfmpegException::throwIfError(av_frame_ref(frame_, other.frame_),
                                 "引用 AVFrame");
   source_generation_ = other.source_generation_;
+  source_frame_index_ = other.source_frame_index_;
 }
 
 Frame& Frame::operator=(const Frame& other) {
@@ -100,14 +101,17 @@ Frame& Frame::operator=(const Frame& other) {
 
 Frame::Frame(Frame&& other) noexcept
     : frame_(std::exchange(other.frame_, nullptr)),
-      source_generation_(
-          std::exchange(other.source_generation_, std::nullopt)) {}
+      source_generation_(std::exchange(other.source_generation_, std::nullopt)),
+      source_frame_index_(
+          std::exchange(other.source_frame_index_, std::nullopt)) {}
 
 Frame& Frame::operator=(Frame&& other) noexcept {
   if (this != &other) {
     av_frame_free(&frame_);
     frame_ = std::exchange(other.frame_, nullptr);
     source_generation_ = std::exchange(other.source_generation_, std::nullopt);
+    source_frame_index_ =
+        std::exchange(other.source_frame_index_, std::nullopt);
   }
   return *this;
 }
@@ -126,6 +130,7 @@ Frame Frame::Clone() const {
   }
   auto copy = Clone(*frame_);
   copy.source_generation_ = source_generation_;
+  copy.source_frame_index_ = source_frame_index_;
   return copy;
 }
 
@@ -133,6 +138,10 @@ Frame Frame::Ref() const { return Frame(*this); }
 
 std::optional<std::uint64_t> Frame::source_generation() const noexcept {
   return source_generation_;
+}
+
+std::optional<std::uint64_t> Frame::source_frame_index() const noexcept {
+  return source_frame_index_;
 }
 
 const Packet* Frame::GetSourcePacket() const noexcept {
@@ -151,6 +160,7 @@ void Frame::CopyPropertiesFrom(const Frame& source) {
   FfmpegException::throwIfError(av_frame_copy_props(frame_, source.frame_),
                                 "复制 AVFrame 属性");
   source_generation_ = source.source_generation_;
+  source_frame_index_ = source.source_frame_index_;
 }
 
 void Frame::ClearCrop() noexcept {
@@ -217,6 +227,7 @@ AVFrame* Frame::operator->() noexcept { return frame_; }
 
 void Frame::Unref() noexcept {
   source_generation_.reset();
+  source_frame_index_.reset();
   if (frame_) {
     av_frame_unref(frame_);
   }

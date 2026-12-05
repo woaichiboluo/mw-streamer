@@ -45,8 +45,12 @@ class LivePipeline::Impl final {
     }
     scheduler_.SetOnGeneration([this](std::uint64_t generation) {
       if (clip_) clip_->SetGeneration(generation);
-      if (generation > 0 && on_input_generation_finished_)
-        on_input_generation_finished_(generation - 1);
+      if (generation > 0) {
+        source_->RetireVideoReplayThrough(generation - 1);
+        if (on_input_generation_finished_) {
+          on_input_generation_finished_(generation - 1);
+        }
+      }
     });
     if (config_.clip.enabled) {
       clip_ = std::make_unique<internal::ClipOutput>(config_.clip);
@@ -124,6 +128,10 @@ class LivePipeline::Impl final {
   AvMediaFilter& media_filter() {
     CheckStopped();
     return scheduler_.media_filter();
+  }
+  ffmpeg::Frame ReplayVideoFrame(std::uint64_t generation,
+                                 std::uint64_t frame_index) {
+    return source_->ReplayVideoFrame(generation, frame_index);
   }
 
   std::string AddPushUrl(const std::string& url) {
@@ -380,6 +388,10 @@ void LivePipeline::SetOnError(OnError callback) {
   impl_->SetOnError(std::move(callback));
 }
 AvMediaFilter& LivePipeline::media_filter() { return impl_->media_filter(); }
+ffmpeg::Frame LivePipeline::ReplayVideoFrame(std::uint64_t generation,
+                                             std::uint64_t frame_index) {
+  return impl_->ReplayVideoFrame(generation, frame_index);
+}
 std::string LivePipeline::AddPushUrl(const std::string& url) {
   return impl_->AddPushUrl(url);
 }
