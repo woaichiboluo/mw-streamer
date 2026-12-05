@@ -614,12 +614,16 @@ TEST_CASE("Syncer 无音频输入生成的静音经 AAC 编解码后保持静音
   const auto format =
       GENERATE(AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_U8);
   auto config = Config();
-  config.video_pixel_format = AV_PIX_FMT_NONE;
   config.audio_sample_format = format;
   mw::streamer::SyncerConfig syncer_config;
   syncer_config.encoder = config;
-  syncer_config.options.initial_timeout = 20ms;
+  config.video_pixel_format = AV_PIX_FMT_NONE;
   mw::streamer::Syncer syncer(syncer_config);
+  mw::streamer::AvDecoderReadResult video;
+  video.status = AvDecoderReadStatus::kFrame;
+  video.frame = VideoFrame();
+  video.time_base = (*video.frame)->time_base;
+  REQUIRE(syncer.Step(true, &video, 0).consumed);
   std::vector<ffmpeg::Frame> silence;
   constexpr std::size_t kFrameCount = 160;
   std::int64_t now_us = 0;

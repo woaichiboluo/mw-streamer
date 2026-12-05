@@ -173,7 +173,6 @@ class SyncerTiming::Impl final {
                            ? AVRational{1, config_.encoder.audio_sample_rate}
                            : kMicroseconds;
     for (auto* track : {&video_, &audio_}) {
-      track->wait_until = config_.options.initial_timeout.count();
       if (!config_.options.forward_start_shift) {
         track->next = FromUs(config_.options.start_ts.count(), *track);
       }
@@ -213,6 +212,7 @@ class SyncerTiming::Impl final {
       }
       return Correct(track, video, *head, now, on_output);
     }
+    if (!clock_.shift) return {false, {}, kNoWake};
     if (now < track.wait_until) {
       return {false, {}, track.wait_until};
     }
@@ -263,12 +263,16 @@ class SyncerTiming::Impl final {
         Rescale(input.frame->get()->pts, input.time_base, track.time_base);
     std::int64_t pts;
     if (!clock_.shift) {
-      pts = FromUs(clock_.Now(now), track);
-      // A bootstrap backup can extend beyond the held shared clock. The first
-      // real frame must start after it, rather than overlap its last interval.
-      if (track.has_output) pts = std::max(pts, *track.next);
-      track.shift = Subtract(pts, original);
-      clock_.shift = ToUs(*track.shift, track);
+      pts = FromUs(config_.options.start_ts.count(), track);
+      const auto shift = Subtract(pts, original);
+      const auto shared_shift = ToUs(shift, track);
+      const auto peer_deadline = Add(now, config_.options.timeout.count());
+      auto step = Real(track, video, input, pts, now, on_output);
+      if (!step.frame) return step;
+      track.shift = shift;
+      clock_.shift = shared_shift;
+      clock_.Update(ToUs(pts, track), now);
+      (video ? audio_ : video_).wait_until = peer_deadline;
       MW_LOG_DEBUG("streamer",
                    "Syncer[{}] 输出时间轴首次锚定 track={} "
                    "input_pts={} input_tb={}/{} mapped_pts={} output_tb={}/{} "
@@ -277,6 +281,7 @@ class SyncerTiming::Impl final {
                    input.time_base.num, input.time_base.den, pts,
                    track.time_base.num, track.time_base.den, *track.shift,
                    *clock_.shift, now);
+      return step;
     } else {
       const bool desync =
           track.shift &&
@@ -470,9 +475,9 @@ class SyncerTiming::Impl final {
     if (video && on_video_mapping_)
       on_video_mapping_(input.generation, *input.frame, frame);
     if (!video && on_audio_mapping_) on_audio_mapping_(input.generation, frame);
-    // Sentinel anchors its shared clock before submitting the real frame.
-    // Admission failure must not consume the head or advance this track.
-    clock_.Update(ToUs(pts, track), now);
+    // Once running, the shared clock can follow a real head under backpressure.
+    // Cold startup anchors it only after accepting the first frame.
+    if (clock_.shift) clock_.Update(ToUs(pts, track), now);
     if (on_output && !on_output(frame)) return {false, {}, now, true};
     track.next = Add(pts, duration);
     track.has_output = true;

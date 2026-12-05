@@ -1,6 +1,7 @@
 #include "mw/streamer/pipeline/live_pipeline.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -30,6 +31,8 @@ extern "C" {
 #include <libavutil/samplefmt.h>
 }
 
+#include "../platform/loopback_port.h"
+#include "mw/streamer/ffmpeg/av_dictionary.h"
 #include "mw/streamer/init/init.h"
 
 namespace {
@@ -78,7 +81,6 @@ LivePipelineConfig Config() {
                            {"x264-params", "repeat-headers=1"}};
   encoder.audio_sample_format = AV_SAMPLE_FMT_FLTP;
   encoder.audio_sample_rate = 48000;
-  config.syncer.initial_timeout = 20ms;
   config.syncer.timeout = 20ms;
   config.syncer.freeze = 20ms;
   config.syncer.forward_start_shift = true;
@@ -114,9 +116,9 @@ struct FormatCloser {
 };
 
 std::unique_ptr<AVFormatContext, FormatCloser> OpenMedia(
-    const std::string& path) {
+    const std::string& path, AVDictionary** options = nullptr) {
   AVFormatContext* context = nullptr;
-  REQUIRE(avformat_open_input(&context, path.c_str(), nullptr, nullptr) >= 0);
+  REQUIRE(avformat_open_input(&context, path.c_str(), nullptr, options) >= 0);
   std::unique_ptr<AVFormatContext, FormatCloser> input(context);
   REQUIRE(avformat_find_stream_info(input.get(), nullptr) >= 0);
   return input;
@@ -172,16 +174,19 @@ struct CodecCloser {
 
 std::vector<ffmpeg::Frame> DecodePackets(
     const std::vector<ffmpeg::Packet>& packets, bool video,
-    std::size_t begin = 0) {
+    std::size_t begin = 0, const AVCodecParameters* parameters = nullptr) {
   const int stream_index = video ? 0 : 1;
-  const auto* codec =
-      avcodec_find_decoder(video ? AV_CODEC_ID_H264 : AV_CODEC_ID_AAC);
+  const auto* codec = avcodec_find_decoder(parameters ? parameters->codec_id
+                                           : video    ? AV_CODEC_ID_H264
+                                                      : AV_CODEC_ID_AAC);
   REQUIRE(codec != nullptr);
   std::unique_ptr<AVCodecContext, CodecCloser> decoder(
       avcodec_alloc_context3(codec));
   REQUIRE(decoder != nullptr);
   decoder->thread_count = 1;
-  if (!video) {
+  if (parameters) {
+    REQUIRE(avcodec_parameters_to_context(decoder.get(), parameters) >= 0);
+  } else if (!video) {
     // Config() fixes AAC-LC at 48 kHz stereo. Raw AAC packets need the matching
     // AudioSpecificConfig; H264 carries SPS/PPS in its Annex B packets.
     decoder->sample_rate = 48000;
@@ -317,6 +322,8 @@ TEST_CASE("LivePipeline catches up after video overload without shifting AV",
   std::vector<std::int64_t> audio_source_pts;
   std::vector<std::int64_t> video_lateness;
   std::deque<ffmpeg::Frame> video_buffer;
+  std::deque<ffmpeg::Frame> audio_buffer;
+  std::atomic<bool> video_ready{false};
   std::int64_t latest_video_pts = -1;
   std::int64_t latest_audio_pts = -1;
   LivePipeline pipeline(config);
@@ -328,20 +335,26 @@ TEST_CASE("LivePipeline catches up after video overload without shifting AV",
         video_buffer.push_back(frame.Ref());
         const auto produced =
             static_cast<int>(video_source_pts.size()) - buffered_frames;
-        // Warm the optional business FIFO at normal speed, then create over
-        // 250 ms of lateness. Recovery must retain the FIFO's original delay.
-        std::this_thread::sleep_for(produced > 0 && produced <= 10 ? 60ms
+        // Establish output cadence before injecting over 250 ms of lateness.
+        // Recovery must retain the business FIFO's original delay.
+        std::this_thread::sleep_for(produced > 3 && produced <= 13 ? 60ms
                                                                    : 2ms);
         if (produced <= 0) return std::nullopt;
+        if (produced == 1) video_ready.store(true);
         auto output = std::move(video_buffer.front());
         video_buffer.pop_front();
         return output;
       });
-  pipeline.media_filter().SetOnAudio([&](const ffmpeg::Frame& frame) {
-    audio_source_pts.push_back(
-        av_rescale_q(frame->pts, frame->time_base, AVRational{1, 1000000}));
-    return frame.Ref();
-  });
+  pipeline.media_filter().SetOnAudio(
+      [&](const ffmpeg::Frame& frame) -> std::optional<ffmpeg::Frame> {
+        audio_source_pts.push_back(
+            av_rescale_q(frame->pts, frame->time_base, AVRational{1, 1000000}));
+        audio_buffer.push_back(frame.Ref());
+        if (!video_ready.load()) return std::nullopt;
+        auto output = std::move(audio_buffer.front());
+        audio_buffer.pop_front();
+        return output;
+      });
   const auto started = Clock::now();
   pipeline.SetOnOutputPacket([&](const ffmpeg::Packet& packet) {
     const auto pts =
@@ -659,8 +672,130 @@ TEST_CASE("LivePipeline continues encoding after local recording fails",
   CheckEncoded(observations.output, true, true);
 }
 
+void CheckBufferedAvMarkers(
+    const std::vector<ffmpeg::Packet>& packets, int width, int height,
+    const std::array<ffmpeg::CodecParameters, 2>* parameters = nullptr) {
+  const auto frames = DecodePackets(
+      packets, true, 0, parameters ? (*parameters)[0].get() : nullptr);
+  REQUIRE_FALSE(frames.empty());
+  if (!parameters) REQUIRE(frames.front()->pts == 0);
+  const auto marker_luma = [](const ffmpeg::Frame& frame) {
+    int sum = 0;
+    for (int row = 8; row < 24; ++row)
+      for (int column = 8; column < 24; ++column)
+        sum += frame->data[0][row * frame->linesize[0] + column];
+    return sum / 256.0;
+  };
+  for (std::size_t index = 1; index < frames.size(); ++index)
+    REQUIRE(frames[index]->pts > frames[index - 1]->pts);
+  CHECK(marker_luma(frames.front()) >= 170);
+  CHECK(marker_luma(frames.front()) <= 190);
+  std::vector<std::int64_t> video_events;
+  bool was_marked = false;
+  for (const auto& frame : frames) {
+    REQUIRE(frame->width == width);
+    REQUIRE(frame->height == height);
+    const bool marked = marker_luma(frame) >= 140;
+    if (marked && !was_marked) video_events.push_back(frame->pts);
+    was_marked = marked;
+  }
+  const auto audio = DecodePackets(
+      packets, false, 0, parameters ? (*parameters)[1].get() : nullptr);
+  REQUIRE_FALSE(audio.empty());
+  double energy = 0;
+  std::vector<std::int64_t> audio_events;
+  bool was_audible = false;
+  std::int64_t previous_audio_pts = AV_NOPTS_VALUE;
+  for (const auto& frame : audio) {
+    REQUIRE(frame->format == AV_SAMPLE_FMT_FLTP);
+    REQUIRE(frame->sample_rate == 48000);
+    if (previous_audio_pts != AV_NOPTS_VALUE)
+      REQUIRE(frame->pts > previous_audio_pts);
+    previous_audio_pts = frame->pts;
+    double frame_energy = 0;
+    for (int channel = 0; channel < frame->ch_layout.nb_channels; ++channel) {
+      const auto* samples =
+          reinterpret_cast<const float*>(frame->extended_data[channel]);
+      for (int sample = 0; sample < frame->nb_samples; ++sample)
+        frame_energy += static_cast<double>(samples[sample] * samples[sample]);
+    }
+    energy += frame_energy;
+    const bool audible = frame_energy > 0.01;
+    if (audible && !was_audible) audio_events.push_back(frame->pts);
+    was_audible = audible;
+  }
+  REQUIRE(energy > 1.0);
+  const std::size_t event_count = parameters ? 3 : 2;
+  REQUIRE(video_events.size() >= event_count);
+  REQUIRE(audio_events.size() >= event_count);
+  const auto video_packet = std::find_if(
+      packets.begin(), packets.end(),
+      [](const ffmpeg::Packet& packet) { return packet->stream_index == 0; });
+  const auto audio_packet = std::find_if(
+      packets.begin(), packets.end(),
+      [](const ffmpeg::Packet& packet) { return packet->stream_index == 1; });
+  REQUIRE(video_packet != packets.end());
+  REQUIRE(audio_packet != packets.end());
+  for (std::size_t event = 0; event < event_count; ++event) {
+    const auto video_us =
+        av_rescale_q(video_events[event], (*video_packet)->time_base,
+                     AVRational{1, 1000000});
+    const auto audio_us =
+        av_rescale_q(audio_events[event], (*audio_packet)->time_base,
+                     AVRational{1, 1000000});
+    CAPTURE(event, video_us, audio_us);
+    // A late RTSP subscriber can wait for the next IDR. Subsequent media
+    // markers must agree within video quantization and AAC priming/preecho.
+    const auto tolerance_us = parameters && event == 0 ? 276000 : 76000;
+    CHECK(std::abs(video_us - audio_us) <= tolerance_us);
+  }
+}
+
+struct PushedAv {
+  std::array<ffmpeg::CodecParameters, 2> parameters;
+  std::vector<ffmpeg::Packet> packets;
+};
+
+PushedAv ReadPushedAv(const std::string& url) {
+  ffmpeg::AvDictionary options({{"rtsp_transport", "tcp"},
+                                {"timeout", "4000000"},
+                                {"analyzeduration", "250000"}});
+  const auto input = OpenMedia(url, options.address());
+  REQUIRE(input->nb_streams == 2);
+  const int video =
+      av_find_best_stream(input.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+  const int audio =
+      av_find_best_stream(input.get(), AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+  REQUIRE(video >= 0);
+  REQUIRE(audio >= 0);
+  PushedAv pushed{{ffmpeg::CodecParameters(*input->streams[video]->codecpar),
+                   ffmpeg::CodecParameters(*input->streams[audio]->codecpar)},
+                  {}};
+  std::array<int, 2> counts{};
+  while (pushed.packets.size() < 280 && (counts[0] < 75 || counts[1] < 115)) {
+    ffmpeg::Packet packet;
+    REQUIRE(av_read_frame(input.get(), packet.get()) >= 0);
+    REQUIRE((packet->stream_index == video || packet->stream_index == audio));
+    packet->time_base = input->streams[packet->stream_index]->time_base;
+    packet->stream_index = packet->stream_index == video ? 0 : 1;
+    ++counts[packet->stream_index];
+    pushed.packets.push_back(std::move(packet));
+  }
+  CHECK(counts[0] >= 75);
+  CHECK(counts[1] >= 115);
+  const auto keys = std::count_if(pushed.packets.begin(), pushed.packets.end(),
+                                  [](const ffmpeg::Packet& packet) {
+                                    return packet->stream_index == 0 &&
+                                           (packet->flags & AV_PKT_FLAG_KEY);
+                                  });
+  CAPTURE(counts, keys);
+  REQUIRE(keys > 0);
+  return pushed;
+}
+
 void CheckBufferedAv(int buffered_frames, bool full_hd,
-                     std::optional<bool> stall_video = std::nullopt) {
+                     std::optional<bool> stall_video = std::nullopt,
+                     bool verify_push = false) {
   using Clock = std::chrono::steady_clock;
   CAPTURE(buffered_frames, full_hd, stall_video);
   const auto runtime = InitRuntime();
@@ -669,6 +804,7 @@ void CheckBufferedAv(int buffered_frames, bool full_hd,
   config.encoder.fps = {30, 1};
   config.encoder.width = full_hd ? 1920 : 64;
   config.encoder.height = full_hd ? 1080 : 64;
+  if (verify_push) config.encoder.gop_size = 6;
   Observations observations;
   std::deque<ffmpeg::Frame> video_buffer;
   std::deque<ffmpeg::Frame> audio_buffer;
@@ -676,9 +812,6 @@ void CheckBufferedAv(int buffered_frames, bool full_hd,
   std::atomic<bool> premature_packet{false};
   std::atomic<int> video_returned{0};
   std::atomic<int> audio_returned{0};
-  std::atomic<int> standby_video_packets{0};
-  std::atomic<int> standby_audio_packets{0};
-  std::atomic<std::int64_t> first_packet_wall_us{-1};
   int video_calls = 0;
   bool unexpected_dimensions = false;
   std::int64_t first_video_input_pts = AV_NOPTS_VALUE;
@@ -708,16 +841,7 @@ void CheckBufferedAv(int buffered_frames, bool full_hd,
   } release_before_stop{gate};
   Observe(pipeline, observations);
   pipeline.SetOnOutputPacket([&](const ffmpeg::Packet& packet) {
-    auto unset = std::int64_t{-1};
-    first_packet_wall_us.compare_exchange_strong(
-        unset, std::chrono::duration_cast<std::chrono::microseconds>(
-                   Clock::now().time_since_epoch())
-                   .count());
-    if (!ready.load()) {
-      premature_packet.store(true);
-      if (packet->stream_index == 0) ++standby_video_packets;
-      if (packet->stream_index == 1) ++standby_audio_packets;
-    }
+    if (!ready.load()) premature_packet.store(true);
     if (stall_video) {
       std::unique_lock lock(gate.mutex);
       const bool stalled_track = packet->stream_index == (*stall_video ? 0 : 1);
@@ -742,10 +866,6 @@ void CheckBufferedAv(int buffered_frames, bool full_hd,
                                  frame->height != config.encoder.height;
         video_buffer.push_back(frame.Ref());
         if (video_calls <= buffered_frames) return std::nullopt;
-        if (!ready.load()) {
-          opened = std::chrono::steady_clock::now();
-          ready.store(true);
-        }
         auto output = std::move(video_buffer.front());
         video_buffer.pop_front();
         if (av_frame_make_writable(output.get()) < 0)
@@ -753,18 +873,20 @@ void CheckBufferedAv(int buffered_frames, bool full_hd,
         const auto source_us =
             av_rescale_q(output->pts - first_video_input_pts, output->time_base,
                          AVRational{1, 1000000});
-        // Keep the actual source image, with two identifiable AV events at
-        // source time zero and one second. Only this small patch is replaced.
-        const int luma = source_us >= 500000 && source_us < 1000000 ? 96 : 180;
+        // Mark the start of each source second in a small patch.
+        const int luma = source_us % 1000000 < 500000 ? 180 : 96;
         for (int plane = 0; plane < 3; ++plane) {
           const int dimension = plane == 0 ? 32 : 16;
           for (int row = 0; row < dimension; ++row)
             std::fill_n(output->data[plane] + row * output->linesize[plane],
                         dimension, plane == 0 ? luma : 128);
         }
-        if (first_video_output_pts == AV_NOPTS_VALUE)
-          first_video_output_pts = output->pts;
         ++video_returned;
+        if (!ready.load()) {
+          first_video_output_pts = output->pts;
+          opened = Clock::now();
+          ready.store(true);
+        }
         return output;
       });
   pipeline.media_filter().SetOnAudio(
@@ -778,9 +900,10 @@ void CheckBufferedAv(int buffered_frames, bool full_hd,
         const int rate = output->sample_rate;
         const auto begin = av_rescale_q(output->pts - (*first_audio_input)->pts,
                                         output->time_base, AVRational{1, rate});
-        const auto silence_begin = std::max<std::int64_t>(0, rate / 2 - begin);
+        const auto slot = begin % rate;
+        const auto silence_begin = std::max<std::int64_t>(0, rate / 2 - slot);
         const auto silence_end =
-            std::min<std::int64_t>(output->nb_samples, rate - begin);
+            std::min<std::int64_t>(output->nb_samples, rate - slot);
         if (silence_begin < silence_end) {
           if (av_frame_make_writable(output.get()) < 0 ||
               av_samples_set_silence(
@@ -793,11 +916,43 @@ void CheckBufferedAv(int buffered_frames, bool full_hd,
         ++audio_returned;
         return output;
       });
-  const auto input =
-      (fs::u8path(MW_STREAMER_TEST_DATA_DIR) /
-       (full_hd ? "h264_aac_1080p_30fps.mp4" : "h264_aac_30fps.mp4"))
-          .generic_u8string();
+  auto input = (fs::u8path(MW_STREAMER_TEST_DATA_DIR) /
+                (full_hd ? "h264_aac_1080p_30fps.mp4" : "h264_aac_30fps.mp4"))
+                   .generic_u8string();
+  std::optional<OutputDirectory> directory;
+  std::string push_url;
+  if (verify_push) {
+    // The ten-second fixture needs a continuous tail beyond the warmup.
+    directory.emplace();
+    fs::copy_file(fs::u8path(input), fs::u8path(directory->File("source.mp4")));
+    input = directory->File("input.ffconcat");
+    std::ofstream playlist(fs::u8path(input), std::ios::binary);
+    playlist << "ffconcat version 1.0\nfile source.mp4\nfile source.mp4\n";
+    playlist.close();
+    REQUIRE(playlist);
+
+    const auto port = mw::streamer::test::ReservePort();
+    pipeline.AddRtspPublish("127.0.0.1", port);
+    push_url = "rtsp://127.0.0.1:" + std::to_string(port) +
+               "/live_pipeline/forwarded_buffered_av";
+    pipeline.AddPushUrl(push_url);
+  }
   REQUIRE(pipeline.Start(input));
+  std::optional<PushedAv> pushed;
+  if (verify_push) {
+    CHECK_FALSE(observations.Wait(
+        [&] {
+          return !observations.output.empty() || !observations.errors.empty();
+        },
+        9s));
+    REQUIRE(observations.ErrorCount() == 0);
+    CHECK(pipeline.remuxer_status().empty());
+    pushed = ReadPushedAv(push_url);
+    const auto pushes = pipeline.remuxer_status();
+    REQUIRE(pushes.size() == 1);
+    CHECK(pushes.front().status == 0);
+    REQUIRE(observations.ErrorCount() == 0);
+  }
   bool stalled = true;
   bool peer_advanced = true;
   if (stall_video) {
@@ -843,23 +998,17 @@ void CheckBufferedAv(int buffered_frames, bool full_hd,
       std::chrono::duration_cast<std::chrono::microseconds>(
           opened - first_video_input_at)
           .count();
-  const auto first_packet_us =
-      first_packet_wall_us.load() -
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          first_video_input_at.time_since_epoch())
-          .count();
-  CAPTURE(buffering_us, first_packet_us);
+  CAPTURE(buffering_us);
+  REQUIRE_FALSE(premature_packet.load());
   if (buffered_frames == 100) {
-    REQUIRE_FALSE(premature_packet.load());
     CHECK(buffering_us >= 3200000);
     CHECK(buffering_us < 4000000);
-  } else {
-    REQUIRE(standby_video_packets.load() > 0);
-    REQUIRE(standby_audio_packets.load() > 0);
+  } else if (buffered_frames == 200) {
     CHECK(buffering_us >= 6500000);
     CHECK(buffering_us < 7500000);
-    CHECK(first_packet_us >= 5900000);
-    CHECK(first_packet_us < 6500000);
+  } else {
+    CHECK(buffering_us >= 9800000);
+    CHECK(buffering_us < 11500000);
   }
   REQUIRE(video_calls > buffered_frames);
   REQUIRE(first_video_output_pts == first_video_input_pts);
@@ -867,98 +1016,26 @@ void CheckBufferedAv(int buffered_frames, bool full_hd,
   REQUIRE(first_audio_output);
   REQUIRE((*first_audio_output)->data[0] == (*first_audio_input)->data[0]);
   REQUIRE((*first_audio_output)->pts == (*first_audio_input)->pts);
-  const auto frames = DecodePackets(observations.output, true);
-  REQUIRE_FALSE(frames.empty());
-  REQUIRE(frames.front()->pts == 0);
-  const auto marker_luma = [](const ffmpeg::Frame& frame) {
-    int sum = 0;
-    for (int row = 8; row < 24; ++row)
-      for (int column = 8; column < 24; ++column)
-        sum += frame->data[0][row * frame->linesize[0] + column];
-    return sum / 256.0;
-  };
-  const auto restored = std::find_if(
-      frames.begin(), frames.end(),
-      [&](const ffmpeg::Frame& frame) { return marker_luma(frame) >= 140; });
-  REQUIRE(restored != frames.end());
-  if (buffered_frames == 100) {
-    REQUIRE(restored == frames.begin());
-  } else {
-    REQUIRE(restored != frames.begin());
-    CHECK(marker_luma(frames.front()) >= 14);
-    CHECK(marker_luma(frames.front()) <= 18);
-  }
-  for (std::size_t index = 1; index < frames.size(); ++index)
-    REQUIRE(frames[index]->pts > frames[index - 1]->pts);
-  CHECK(marker_luma(*restored) >= 170);
-  CHECK(marker_luma(*restored) <= 190);
-  std::vector<std::int64_t> video_events;
-  bool was_marked = false;
-  for (const auto& frame : frames) {
-    REQUIRE(frame->width == config.encoder.width);
-    REQUIRE(frame->height == config.encoder.height);
-    const bool marked = marker_luma(frame) >= 140;
-    if (marked && !was_marked) video_events.push_back(frame->pts);
-    was_marked = marked;
-  }
-  const auto audio = DecodePackets(observations.output, false);
-  REQUIRE_FALSE(audio.empty());
-  double energy = 0;
-  std::vector<std::int64_t> audio_events;
-  bool was_audible = false;
-  std::int64_t previous_audio_pts = AV_NOPTS_VALUE;
-  for (const auto& frame : audio) {
-    REQUIRE(frame->format == AV_SAMPLE_FMT_FLTP);
-    REQUIRE(frame->sample_rate == 48000);
-    if (previous_audio_pts != AV_NOPTS_VALUE)
-      REQUIRE(frame->pts > previous_audio_pts);
-    previous_audio_pts = frame->pts;
-    double frame_energy = 0;
-    for (int channel = 0; channel < frame->ch_layout.nb_channels; ++channel) {
-      const auto* samples =
-          reinterpret_cast<const float*>(frame->extended_data[channel]);
-      for (int sample = 0; sample < frame->nb_samples; ++sample)
-        frame_energy += static_cast<double>(samples[sample] * samples[sample]);
-    }
-    energy += frame_energy;
-    const bool audible = frame_energy > 0.01;
-    if (audible && !was_audible) audio_events.push_back(frame->pts);
-    was_audible = audible;
-  }
-  REQUIRE(energy > 1.0);
-  REQUIRE(video_events.size() >= 2);
-  REQUIRE(audio_events.size() >= 2);
-  const auto video_packet = std::find_if(
-      observations.output.begin(), observations.output.end(),
-      [](const ffmpeg::Packet& packet) { return packet->stream_index == 0; });
-  const auto audio_packet = std::find_if(
-      observations.output.begin(), observations.output.end(),
-      [](const ffmpeg::Packet& packet) { return packet->stream_index == 1; });
-  REQUIRE(video_packet != observations.output.end());
-  REQUIRE(audio_packet != observations.output.end());
-  for (std::size_t event = 0; event < 2; ++event) {
-    const auto video_us =
-        av_rescale_q(video_events[event], (*video_packet)->time_base,
-                     AVRational{1, 1000000});
-    const auto audio_us =
-        av_rescale_q(audio_events[event], (*audio_packet)->time_base,
-                     AVRational{1, 1000000});
-    CAPTURE(event, video_us, audio_us);
-    // Allow video quantization and two AAC blocks for priming/preecho.
-    CHECK(std::abs(video_us - audio_us) <= 76000);
-  }
-  if (buffered_frames == 200)
-    REQUIRE(audio.front()->pts < audio_events.front());
+  CheckBufferedAvMarkers(observations.output, config.encoder.width,
+                         config.encoder.height);
+  if (pushed)
+    CheckBufferedAvMarkers(pushed->packets, config.encoder.width,
+                           config.encoder.height, &pushed->parameters);
 }
 
-TEST_CASE("LivePipeline buffers AV at thirty fps through startup or standby",
+TEST_CASE("LivePipeline waits for buffered AV at thirty fps before output",
           "[pipeline][integration][buffering]") {
   CheckBufferedAv(GENERATE(100, 200), false);
 }
 
-TEST_CASE("LivePipeline buffers 1080p AV through startup or standby",
+TEST_CASE("LivePipeline waits for buffered 1080p AV before output",
           "[pipeline][integration][buffering][1080p]") {
   CheckBufferedAv(GENERATE(100, 200), true);
+}
+
+TEST_CASE("LivePipeline pushes synchronized AV after ten seconds of buffering",
+          "[pipeline][integration][buffering][rtsp]") {
+  CheckBufferedAv(300, false, std::nullopt, true);
 }
 
 TEST_CASE("LivePipeline restores AV markers after either encoder track stalls",
@@ -966,7 +1043,7 @@ TEST_CASE("LivePipeline restores AV markers after either encoder track stalls",
   CheckBufferedAv(100, false, GENERATE(false, true));
 }
 
-TEST_CASE("LivePipeline retains and encodes the top-level standby frame",
+TEST_CASE("LivePipeline remains silent before input and uses standby after EOF",
           "[pipeline][integration][backup]") {
   const auto runtime = InitRuntime();
   OutputDirectory directory;
@@ -992,33 +1069,109 @@ TEST_CASE("LivePipeline retains and encodes the top-level standby frame",
   config.backup_video.reset();
   backup.Unref();
   Observe(pipeline, observations);
-  const auto output = pipeline.AddPushUrl(directory.File("standby.mp4"));
-  REQUIRE(pipeline.Start(directory.File("missing.mp4")));
-  REQUIRE(observations.Wait(
-      [&] {
-        return observations.output.size() >= 6 || !observations.errors.empty();
-      },
-      4s));
-  pipeline.Stop();
-  REQUIRE(observations.errors.empty());
-  CHECK(pipeline.error() == nullptr);
-  CHECK(observations.input.empty());
-  REQUIRE(observations.output.size() >= 6);
+  SECTION("before the first valid frame") {
+    pipeline.AddPushUrl("rtsp://127.0.0.1:1/live_pipeline/not_started");
+    REQUIRE(pipeline.Start(directory.File("missing.mp4")));
+    CHECK_FALSE(observations.Wait(
+        [&] {
+          return !observations.output.empty() || !observations.errors.empty();
+        },
+        2500ms));
+    CHECK(pipeline.remuxer_status().empty());
+    pipeline.Stop();
+    CHECK(observations.input.empty());
+    CHECK(observations.output.empty());
+    CHECK(observations.errors.empty());
+    CHECK_FALSE(pipeline.error());
+  }
 
-  CheckRecording(output, true, false);
-  const auto frames = DecodePackets(observations.output, true);
-  REQUIRE_FALSE(frames.empty());
-  const auto& decoded = frames.front();
-  REQUIRE(decoded->format == AV_PIX_FMT_YUV420P);
-  REQUIRE(decoded->width == 64);
-  REQUIRE(decoded->height == 64);
-  for (int row = 0; row < decoded->height; ++row) {
-    for (int column = 0; column < decoded->width; ++column) {
-      const int luma = decoded->data[0][row * decoded->linesize[0] + column];
-      REQUIRE(luma >= 178);
-      REQUIRE(luma <= 182);
+  SECTION("after the source reaches EOF") {
+    const auto output = pipeline.AddPushUrl(directory.File("standby.mp4"));
+    REQUIRE(pipeline.Start(SamplePath()));
+    REQUIRE(observations.Wait([&] {
+      return pipeline.input_status().state == AvMediaSourceState::kEnded ||
+             !observations.errors.empty();
+    }));
+    REQUIRE(pipeline.input_status().state == AvMediaSourceState::kEnded);
+    std::size_t packets_at_eof;
+    {
+      std::lock_guard<std::mutex> lock(observations.mutex);
+      packets_at_eof = observations.output.size();
+    }
+    REQUIRE(observations.Wait(
+        [&] {
+          return observations.output.size() >= packets_at_eof + 16 ||
+                 !observations.errors.empty();
+        },
+        4s));
+    pipeline.Stop();
+    REQUIRE(observations.errors.empty());
+    CHECK(pipeline.error() == nullptr);
+    CHECK_FALSE(observations.input.empty());
+    REQUIRE(observations.output.size() >= packets_at_eof + 16);
+
+    CheckRecording(output, true, false);
+    const auto frames = DecodePackets(observations.output, true);
+    REQUIRE_FALSE(frames.empty());
+    const auto& decoded = frames.back();
+    REQUIRE(decoded->format == AV_PIX_FMT_YUV420P);
+    REQUIRE(decoded->width == 64);
+    REQUIRE(decoded->height == 64);
+    for (int row = 0; row < decoded->height; ++row) {
+      for (int column = 0; column < decoded->width; ++column) {
+        const int luma = decoded->data[0][row * decoded->linesize[0] + column];
+        REQUIRE(luma >= 178);
+        REQUIRE(luma <= 182);
+      }
     }
   }
+}
+
+TEST_CASE("LivePipeline waits for standby video before publishing audio",
+          "[pipeline][integration][backup]") {
+  const auto runtime = InitRuntime();
+  OutputDirectory directory;
+  Observations observations;
+  auto config = Config();
+  config.syncer.timeout = 750ms;
+  std::atomic<int> video_inputs{0};
+  std::optional<bool> push_started_before_video;
+  LivePipeline pipeline(config);
+  pipeline.media_filter().SetOnVideo(
+      [&](const ffmpeg::Frame&) -> std::optional<ffmpeg::Frame> {
+        ++video_inputs;
+        return std::nullopt;
+      });
+  Observe(pipeline, observations);
+  pipeline.SetOnOutputPacket([&](const ffmpeg::Packet& packet) {
+    if (packet->stream_index == 0 && !push_started_before_video) {
+      push_started_before_video = !pipeline.remuxer_status().empty();
+    }
+    observations.Output(packet);
+  });
+  const auto recording = pipeline.AddPushUrl(directory.File("audio-first.mp4"));
+  pipeline.AddPushUrl("rtsp://127.0.0.1:1/live_pipeline/audio_first");
+
+  REQUIRE(pipeline.Start(SamplePath()));
+  const bool publishing = observations.Wait([&] {
+    return !pipeline.remuxer_status().empty() || !observations.errors.empty();
+  });
+  const auto push_status = pipeline.remuxer_status();
+  pipeline.Stop();
+
+  REQUIRE(publishing);
+  REQUIRE_FALSE(push_status.empty());
+  REQUIRE(observations.errors.empty());
+  CHECK_FALSE(pipeline.error());
+  CHECK(video_inputs.load() > 0);
+  REQUIRE_FALSE(observations.output.empty());
+  CHECK(observations.output.front()->stream_index == 1);
+  REQUIRE(push_started_before_video.has_value());
+  CHECK_FALSE(*push_started_before_video);
+  const auto video = DecodePackets(observations.output, true);
+  REQUIRE_FALSE(video.empty());
+  CHECK(video.front()->data[0][0] == 16);
+  CheckRecording(recording, true, true);
 }
 
 TEST_CASE("LivePipeline exposes video PTS mapping with clipping disabled",
@@ -1027,7 +1180,6 @@ TEST_CASE("LivePipeline exposes video PTS mapping with clipping disabled",
   auto config = Config();
   config.encoder.audio_sample_format = AV_SAMPLE_FMT_NONE;
   config.syncer.start_ts = 30s;
-  config.syncer.initial_timeout = 2s;
   config.syncer.timeout = 2s;
   struct Mapping {
     std::uint64_t generation;
@@ -1255,7 +1407,6 @@ void CheckProcessorClip(bool cuda, int output_fps = 25) {
   config.encoder.fps = {output_fps, 1};
   config.encoder.gop_size = 5;
   config.clip.enabled = true;
-  config.syncer.initial_timeout = 2s;
   config.syncer.timeout = 2s;
   config.syncer.start_ts = 30s;
   if (cuda) {
@@ -1380,7 +1531,6 @@ TEST_CASE("LivePipeline loop epochs reject events from a previous source pass",
   config.input.proxy.loop = true;
   config.encoder.gop_size = 5;
   config.clip.enabled = true;
-  config.syncer.initial_timeout = 2s;
   config.syncer.timeout = 2s;
   LivePipeline pipeline(config);
   std::uint64_t first_generation = 0;

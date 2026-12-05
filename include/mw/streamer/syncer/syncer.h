@@ -15,16 +15,13 @@ namespace mw::streamer {
 
 // Continuity policy, independent of encoder formats and standby storage.
 struct SyncerOptions {
-  // Per-track wait for the first real frame since Reset. Backup output does
-  // not end startup; accepting a real frame switches to timeout below.
-  std::chrono::microseconds initial_timeout{4000000};
   std::chrono::microseconds timeout{1000000};
   std::chrono::microseconds freeze{5000000};
   std::chrono::microseconds max_streams_diff{1000};
   std::chrono::microseconds start_ts{0};
   // False seeds each track's expected PTS with start_ts, filling positive
   // initial gaps and correcting negative offsets.
-  // True leaves it unset until the first frame or input timeout.
+  // True leaves it unset until the first frame or a running track times out.
   bool forward_start_shift = false;
 };
 
@@ -49,7 +46,8 @@ struct SyncerStep {
   bool consumed = false;
   std::optional<ffmpeg::Frame> frame;
   // Earliest useful retry in the caller's elapsed monotonic microseconds,
-  // including after a returned frame ends a bounded fill batch.
+  // including after a returned frame ends a bounded fill batch. The maximum
+  // int64 value means wait for input or for the other track to start output.
   std::int64_t wake_us = 0;
   // The output was not accepted. Retry on downstream space or the caller's
   // backpressure timer; no frame was committed and the head is unconsumed.
@@ -58,9 +56,10 @@ struct SyncerStep {
 
 // Maintains a shared continuous media timeline without owning threads, queues
 // or a realtime clock. The caller paces delivery and serializes Step/Reset.
-// EOF is consumed without closing either track. Missing input uses frozen or
-// backup video and silence after timeout and the shared clock's two-second
-// hold. Output headers are independently owned; media buffers remain shared
+// EOF is consumed without closing either track. Backup output begins only
+// after the first real frame has been accepted and the running stream times
+// out, subject to the shared clock's two-second hold. Output headers are
+// independently owned; media buffers remain shared
 // read-only, preserving CPU/GPU storage and layout.
 class MW_STREAMER_API Syncer final {
  public:

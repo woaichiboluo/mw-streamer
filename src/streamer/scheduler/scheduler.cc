@@ -408,6 +408,10 @@ class Scheduler::Impl final {
         track.head.status == AvDecoderReadStatus::kNull ? nullptr : &track.head;
     const auto& output = index == 0 ? on_video_frame_ : on_audio_frame_;
     auto step = syncer_.Step(index == 0, head, now, output);
+    auto& peer = tracks_[1 - index];
+    // A missing track has no timer while waiting for the first real frame.
+    if (step.frame && peer.enabled && peer.syncer_wake_us == kNoWake)
+      peer.syncer_wake_us = now;
     if (performance_ && index == 0 && step.frame)
       performance_->VideoToEncoder();
     if (head || step.frame || step.blocked)

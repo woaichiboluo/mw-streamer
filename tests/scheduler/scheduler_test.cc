@@ -80,7 +80,6 @@ SchedulerConfig Config() {
   config.syncer.encoder.audio_sample_format = AV_SAMPLE_FMT_S16;
   config.syncer.encoder.audio_sample_rate = 32000;
   config.syncer.encoder.audio_channel_layout = AV_CHANNEL_LAYOUT_MONO;
-  config.syncer.options.initial_timeout = 20ms;
   config.syncer.options.timeout = 20ms;
   config.syncer.options.freeze = 20ms;
   return config;
@@ -313,7 +312,6 @@ TEST_CASE("Scheduler filters source video before frame-rate conversion",
   auto config = Config();
   config.syncer.encoder.fps = {output_fps, 1};
   config.syncer.encoder.audio_sample_format = AV_SAMPLE_FMT_NONE;
-  config.syncer.options.initial_timeout = 2s;
   config.syncer.options.forward_start_shift = false;
   Scheduler scheduler(ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCpu),
                       source, config);
@@ -416,7 +414,6 @@ TEST_CASE("Scheduler starts with buffered business frames instead of standby",
   auto source = Source();
   auto config = Config();
   config.syncer.encoder.fps = {30, 1};
-  config.syncer.options.initial_timeout = 4s;
   config.syncer.options.timeout = 1s;
   config.syncer.options.forward_start_shift = true;
   Scheduler scheduler(ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCpu),
@@ -538,7 +535,7 @@ TEST_CASE("Scheduler starts with buffered business frames instead of standby",
 }
 
 TEST_CASE(
-    "Scheduler recovers synchronized buffered media after startup standby",
+    "Scheduler starts synchronized buffered media without startup standby",
     "[scheduler][buffering][recovery]") {
   using Clock = std::chrono::steady_clock;
   struct SourceFrame {
@@ -571,7 +568,6 @@ TEST_CASE(
   std::atomic<bool> ready{false};
   Clock::time_point released_at;
   std::int64_t max_shift_difference_us = 0;
-  bool first_audio_is_silent = false;
   const auto filter =
       [&](std::size_t index,
           const ffmpeg::Frame& frame) -> std::optional<ffmpeg::Frame> {
@@ -607,13 +603,6 @@ TEST_CASE(
     }
     const auto pts_us =
         av_rescale_q(frame->pts, frame->time_base, AVRational{1, 1000000});
-    if (index == 1 && outputs[index].empty()) {
-      const auto* samples =
-          reinterpret_cast<const std::int16_t*>(frame->data[0]);
-      first_audio_is_silent =
-          std::all_of(samples, samples + frame->nb_samples,
-                      [](std::int16_t sample) { return sample == 0; });
-    }
     outputs[index].push_back(
         {frame->data[0], pts_us, source_pts_us, Clock::now(), ready.load()});
     if (source_pts_us &&
@@ -656,14 +645,11 @@ TEST_CASE(
   CHECK(calls[0].load() >= 235);
   CHECK(released_at - started >= 6500ms);
   CHECK(released_at - started < 7500ms);
-  CHECK(first_audio_is_silent);
   for (std::size_t index = 0; index < 2; ++index) {
     CAPTURE(index);
     REQUIRE_FALSE(outputs[index].empty());
-    CHECK_FALSE(outputs[index].front().ready);
-    CHECK_FALSE(outputs[index].front().source_pts_us);
-    CHECK(outputs[index].front().received - started >= 5900ms);
-    CHECK(outputs[index].front().received - started < 6500ms);
+    CHECK(outputs[index].front().ready);
+    CHECK(outputs[index].front().received >= released_at);
     for (std::size_t frame = 1; frame < outputs[index].size(); ++frame) {
       CAPTURE(frame);
       CHECK(outputs[index][frame].pts_us > outputs[index][frame - 1].pts_us);
@@ -702,11 +688,10 @@ TEST_CASE(
   CHECK(max_shift_difference_us <= 33334);
 }
 
-TEST_CASE("Scheduler retains timeout standby when business filters stay empty",
+TEST_CASE("Scheduler emits no frames while business filters stay empty",
           "[scheduler][buffering]") {
   auto source = Source();
   auto config = Config();
-  config.syncer.options.initial_timeout = 100ms;
   Scheduler scheduler(ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCpu),
                       source, config);
   std::atomic<int> video_calls{0};
@@ -735,17 +720,18 @@ TEST_CASE("Scheduler retains timeout standby when business filters stay empty",
       [&] { return video_calls.load() >= 3 && audio_calls.load() >= 3; }, 1s);
   const int early_video = video_frames.load();
   const int early_audio = audio_frames.load();
-  const bool standby_started = WaitFor(
-      [&] { return video_frames.load() > 0 && audio_frames.load() > 0; }, 4s);
+  const bool emitted = WaitFor(
+      [&] { return video_frames.load() > 0 || audio_frames.load() > 0; },
+      2200ms);
   scheduler.Stop();
   CHECK(filters_advanced);
   CHECK(early_video == 0);
   CHECK(early_audio == 0);
-  CHECK(standby_started);
+  CHECK_FALSE(emitted);
   CHECK_FALSE(scheduler.error());
 }
 
-TEST_CASE("Scheduler standby output follows the Syncer shared clock",
+TEST_CASE("Scheduler standby follows the shared clock after a business frame",
           "[scheduler][realtime]") {
   const int fps = GENERATE(25, 30);
   CAPTURE(fps);
@@ -758,8 +744,15 @@ TEST_CASE("Scheduler standby output follows the Syncer shared clock",
   std::vector<std::chrono::steady_clock::time_point> delivered;
   std::vector<std::int64_t> pts;
   const auto wanted = static_cast<std::size_t>(fps * 4 / 5 + 1);
+  bool sent_first_frame = false;
   Scheduler scheduler(ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCpu),
                       source, config);
+  scheduler.media_filter().SetOnVideo(
+      [&](const ffmpeg::Frame& frame) -> std::optional<ffmpeg::Frame> {
+        if (sent_first_frame) return std::nullopt;
+        sent_first_frame = true;
+        return frame.Ref();
+      });
   scheduler.SetOnVideoFrame([&](const ffmpeg::Frame& frame) {
     std::lock_guard lock(mutex);
     delivered.push_back(std::chrono::steady_clock::now());
@@ -767,7 +760,7 @@ TEST_CASE("Scheduler standby output follows the Syncer shared clock",
     changed.notify_all();
     return true;
   });
-  const auto started = std::chrono::steady_clock::now();
+  REQUIRE(source->Start(SamplePath()));
   REQUIRE(scheduler.Start());
   bool enough_frames;
   {
@@ -779,7 +772,7 @@ TEST_CASE("Scheduler standby output follows the Syncer shared clock",
   REQUIRE(enough_frames);
   // Sentinel holds its shared clock for two seconds, then fills in batches
   // of at most five per retry. The FPS specifies media PTS, not a second cap.
-  CHECK(delivered.front() - started >= 2s);
+  CHECK(delivered[1] - delivered.front() >= 2s);
   for (std::size_t index = 1; index < wanted; ++index) {
     CHECK(pts[index] - pts[index - 1] == 1);
   }
@@ -1319,7 +1312,7 @@ TEST_CASE("Scheduler releases converted frames in input-paced batches",
   CHECK_FALSE(scheduler.error());
 }
 
-TEST_CASE("Scheduler fills missing tracks and drains opposite-only input",
+TEST_CASE("Scheduler fills missing tracks only after a business frame",
           "[scheduler]") {
   const bool audio_input = GENERATE(true, false);
   const bool both_outputs = GENERATE(true, false);
@@ -1364,16 +1357,17 @@ TEST_CASE("Scheduler fills missing tracks and drains opposite-only input",
   CHECK(WaitFor(
       [&] { return source->status().state == AvMediaSourceState::kEnded; },
       8s));
-  CHECK(WaitFor([&] {
-    return (both_outputs || audio_input ? video_frames.load() >= 3 : true) &&
-           (both_outputs || !audio_input ? audio_frames.load() >= 3 : true);
-  }));
+  if (both_outputs) {
+    CHECK(WaitFor(
+        [&] { return video_frames.load() >= 3 && audio_frames.load() >= 3; }));
+  }
   scheduler.Stop();
   CHECK_FALSE(scheduler.error());
   CHECK((video_filtered.load() > 0) == (both_outputs && !audio_input));
   CHECK((audio_filtered.load() > 0) == (both_outputs && audio_input));
   if (!both_outputs) {
-    CHECK((audio_input ? audio_frames.load() : video_frames.load()) == 0);
+    CHECK(video_frames.load() == 0);
+    CHECK(audio_frames.load() == 0);
   }
 }
 
@@ -1410,9 +1404,9 @@ TEST_CASE("Scheduler owns a source reference without controlling its lifecycle",
     });
     REQUIRE(scheduler.Start());
     CHECK_FALSE(scheduler.Start());
-    CHECK(WaitFor([&] { return frames.load() > 0; }));
     scheduler.RequestStop();
     scheduler.Stop();
+    CHECK(frames.load() == 0);
     CHECK(retained.lock()->status().state == AvMediaSourceState::kStopped);
     CHECK_FALSE(scheduler.error());
     REQUIRE(scheduler.Start());
@@ -1459,11 +1453,10 @@ TEST_CASE(
   CHECK_FALSE(scheduler.error());
 }
 
-TEST_CASE("Scheduler Stop wakes an idle driver before the initial timeout",
+TEST_CASE("Scheduler Stop wakes an idle driver waiting for its first frame",
           "[scheduler][lifecycle][stop]") {
   auto source = Source();
   auto config = Config();
-  config.syncer.options.initial_timeout = 4s;
   Scheduler scheduler(ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCpu),
                       source, config);
   std::atomic<int> frames{0};
@@ -1489,6 +1482,7 @@ TEST_CASE("Scheduler forwards an output callback failure once", "[scheduler]") {
     throw std::runtime_error("scheduler output failure");
   });
   scheduler.SetOnError([&](std::exception_ptr) { ++errors; });
+  REQUIRE(source->Start(SamplePath()));
   REQUIRE(scheduler.Start());
   REQUIRE(WaitFor([&] { return errors.load() != 0; }));
   scheduler.Stop();
@@ -1522,6 +1516,7 @@ TEST_CASE("Scheduler reports filter startup failure once and permits restart",
   scheduler.Stop();
   CHECK(errors.load() == 1);
   scheduler.media_filter().SetOnStart({});
+  REQUIRE(source->Start(SamplePath()));
   REQUIRE(scheduler.Start());
   CHECK_FALSE(scheduler.error());
   CHECK(WaitFor([&] { return frames.load() >= 3; }));
@@ -1547,12 +1542,12 @@ TEST_CASE("Scheduler preserves cancellation requested during filter startup",
     return true;
   });
   scheduler.SetOnError([&](std::exception_ptr) { ++errors; });
+  REQUIRE(source->Start(SamplePath()));
+  REQUIRE(WaitFor([&] { return source->info() != nullptr; }));
   REQUIRE(scheduler.Start());
-  // An accidentally restarted Syncer starts filling absent input after its
-  // two-second clock hold. Observe beyond that point before joining it.
   CHECK_FALSE(WaitFor(
       [&] { return video_frames.load() != 0 || audio_frames.load() != 0; },
-      2300ms));
+      250ms));
   scheduler.Stop();
   CHECK(video_frames.load() == 0);
   CHECK(audio_frames.load() == 0);

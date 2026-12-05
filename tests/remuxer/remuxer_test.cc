@@ -1,11 +1,3 @@
-#if defined(_WIN32)
-#include <winsock2.h>
-#else
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
-
 #include <algorithm>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -30,6 +22,7 @@ extern "C" {
 #include <libavutil/mem.h>
 }
 
+#include "../platform/loopback_port.h"
 #include "mw/streamer/ffmpeg/error.h"
 #include "mw/streamer/ffmpeg/frame.h"
 #include "mw/streamer/init/init.h"
@@ -41,6 +34,7 @@ namespace ffmpeg = mw::streamer::ffmpeg;
 namespace fs = std::filesystem;
 using mw::streamer::RecorderState;
 using mw::streamer::Remuxer;
+using mw::streamer::test::ReservePort;
 using Runtime = std::unique_ptr<mw::streamer::MwStreamerContext,
                                 decltype(&mw::streamer::Shutdown)>;
 
@@ -56,45 +50,6 @@ Runtime InitRuntime(const std::string& log_path = {}) {
     config.log.modules["zlm"] = mw::log::LogLevel::kWarning;
   }
   return Runtime(mw::streamer::Init(config), &mw::streamer::Shutdown);
-}
-
-std::uint16_t ReservePort() {
-#if defined(_WIN32)
-  WSADATA data;
-  REQUIRE(WSAStartup(MAKEWORD(2, 2), &data) == 0);
-#endif
-  struct Socket final {
-#if defined(_WIN32)
-    SOCKET handle = INVALID_SOCKET;
-    ~Socket() {
-      closesocket(handle);
-      WSACleanup();
-    }
-#else
-    int handle = -1;
-    ~Socket() { close(handle); }
-#endif
-  };
-  Socket socket;
-  socket.handle = ::socket(AF_INET, SOCK_STREAM, 0);
-#if defined(_WIN32)
-  REQUIRE(socket.handle != INVALID_SOCKET);
-#else
-  REQUIRE(socket.handle >= 0);
-#endif
-  sockaddr_in address{};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  REQUIRE(bind(socket.handle, reinterpret_cast<sockaddr*>(&address),
-               sizeof(address)) == 0);
-#if defined(_WIN32)
-  int size = sizeof(address);
-#else
-  socklen_t size = sizeof(address);
-#endif
-  REQUIRE(getsockname(socket.handle, reinterpret_cast<sockaddr*>(&address),
-                      &size) == 0);
-  return ntohs(address.sin_port);
 }
 
 struct FormatCloser {

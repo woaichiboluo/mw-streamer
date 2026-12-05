@@ -148,13 +148,13 @@ TEST_CASE("Syncer generates a black CPU backup from the video target",
           "[syncer][timing]") {
   const auto format =
       GENERATE(AV_PIX_FMT_RGB24, AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12);
-  auto config = VideoConfig();
+  auto config = MixedConfig();
   config.backup_video.reset();
   config.encoder.video_pixel_format = format;
   Syncer timing(config);
-  REQUIRE_FALSE(timing.Step(true, nullptr, 0).frame);
-  REQUIRE_FALSE(timing.Step(true, nullptr, 4000000).frame);
-  auto first = timing.Step(true, nullptr, 6000000);
+  auto audio = AudioInput(0);
+  REQUIRE(timing.Step(false, &audio, 0).consumed);
+  auto first = timing.Step(true, nullptr, 2000000);
   REQUIRE(first.frame);
   const auto& frame = *first.frame;
   REQUIRE(frame->format == format);
@@ -173,23 +173,23 @@ TEST_CASE("Syncer generates a black CPU backup from the video target",
     const int black = format == AV_PIX_FMT_RGB24 ? 0 : index < 64 ? 16 : 128;
     REQUIRE(pixels[static_cast<std::size_t>(index)] == black);
   }
-  auto second = timing.Step(true, nullptr, 6040000);
+  auto second = timing.Step(true, nullptr, 2040000);
   REQUIRE(second.frame);
   REQUIRE(PtsUs(*second.frame) == kStart + 40000);
 }
 
 TEST_CASE("Syncer retains a custom audio layout independently of its caller",
           "[syncer][timing]") {
-  auto config = AudioConfig();
+  auto config = MixedConfig();
   auto& layout = config.encoder.audio_channel_layout;
   REQUIRE(av_channel_layout_custom_init(&layout, 2) == 0);
   layout.u.map[0].id = AV_CHAN_FRONT_LEFT;
   layout.u.map[1].id = AV_CHAN_FRONT_RIGHT;
   Syncer timing(config);
   av_channel_layout_uninit(&layout);
-  REQUIRE_FALSE(timing.Step(false, nullptr, 0).frame);
-  REQUIRE_FALSE(timing.Step(false, nullptr, 4000000).frame);
-  auto output = timing.Step(false, nullptr, 6000000);
+  auto video = VideoInput(0);
+  REQUIRE(timing.Step(true, &video, 0).consumed);
+  auto output = timing.Step(false, nullptr, 2000000);
   REQUIRE(output.frame);
   const auto& actual = (*output.frame)->ch_layout;
   REQUIRE(actual.nb_channels == 2);
@@ -199,26 +199,27 @@ TEST_CASE("Syncer retains a custom audio layout independently of its caller",
           AV_CHAN_FRONT_RIGHT);
 }
 
-TEST_CASE("Syncer starts backup after initial timeout and media clock hold",
+TEST_CASE("Syncer waits for the first real frame across idle time and EOF",
           "[syncer][timing]") {
-  // With no input, the first timeout initializes the shared media clock.
-  // Use independent clocks so a pre-boundary poll does not postpone the next
-  // poll by 22 ms and hide the exact two-second clock boundary being tested.
-  Syncer before(VideoConfig());
-  const auto waiting = before.Step(true, nullptr, 0);
-  REQUIRE_FALSE(waiting.frame);
-  REQUIRE(waiting.wake_us == 4000000);
-  REQUIRE_FALSE(before.Step(true, nullptr, 3999999).frame);
-  REQUIRE_FALSE(before.Step(true, nullptr, 4000000).frame);
-  REQUIRE_FALSE(before.Step(true, nullptr, 5999999).frame);
-  Syncer timing(VideoConfig());
-  REQUIRE_FALSE(timing.Step(true, nullptr, 0).frame);
-  REQUIRE_FALSE(timing.Step(true, nullptr, 4000000).frame);
-  const auto output = timing.Step(true, nullptr, 6000000);
-  REQUIRE(output.frame);
-  REQUIRE(PtsUs(*output.frame) == kStart);
-  REQUIRE((*output.frame)->data[0][0] == 7);
-  REQUIRE_FALSE(output.consumed);
+  const bool video_first = GENERATE(false, true);
+  Syncer timing(MixedConfig());
+  auto eof = Eof();
+  const auto marker = timing.Step(video_first, &eof, 1000000);
+  CHECK(marker.consumed);
+  CHECK_FALSE(marker.frame);
+  for (const bool video : {false, true}) {
+    const auto waiting = timing.Step(video, nullptr, 20000000);
+    CHECK_FALSE(waiting.frame);
+    CHECK_FALSE(waiting.consumed);
+    CHECK(waiting.wake_us == std::numeric_limits<std::int64_t>::max());
+  }
+
+  auto first = video_first ? VideoInput(50000000) : AudioInput(2400000);
+  const auto started = timing.Step(video_first, &first, 20000000);
+  REQUIRE(started.consumed);
+  REQUIRE(started.frame);
+  CHECK(PtsUs(*started.frame) == kStart);
+  CHECK(PtsUs(*first.frame) == 50000000);
 }
 
 TEST_CASE(
@@ -257,30 +258,26 @@ TEST_CASE(
   REQUIRE(saw_backup);
 }
 
-TEST_CASE(
-    "Syncer switches each track to the running timeout after its first real "
-    "frame",
-    "[syncer][timing]") {
+TEST_CASE("Syncer starts both running timeouts with the first real frame",
+          "[syncer][timing]") {
   const bool video_first = GENERATE(false, true);
   Syncer timing(MixedConfig());
-  REQUIRE(timing.Step(true, nullptr, 0).wake_us == 4000000);
-  REQUIRE(timing.Step(false, nullptr, 0).wake_us == 4000000);
   auto first = video_first ? VideoInput(0) : AudioInput(0);
-  REQUIRE(timing.Step(video_first, &first, 500000).consumed);
-  const auto running = timing.Step(video_first, nullptr, 1499999);
-  REQUIRE_FALSE(running.frame);
-  REQUIRE(running.wake_us == 1500000);
-  const auto waiting = timing.Step(!video_first, nullptr, 1499999);
-  REQUIRE_FALSE(waiting.frame);
-  REQUIRE(waiting.wake_us == 4000000);
+  REQUIRE(timing.Step(video_first, &first, 20000000).consumed);
+  for (const bool video : {false, true}) {
+    const auto waiting = timing.Step(video, nullptr, 20999999);
+    CHECK_FALSE(waiting.frame);
+    CHECK(waiting.wake_us == 21000000);
+  }
+
   auto peer = video_first ? AudioInput(0) : VideoInput(0);
-  REQUIRE(timing.Step(!video_first, &peer, 2000000).consumed);
-  const auto peer_running = timing.Step(!video_first, nullptr, 2999999);
-  REQUIRE_FALSE(peer_running.frame);
-  REQUIRE(peer_running.wake_us == 3000000);
+  REQUIRE(timing.Step(!video_first, &peer, 22000000).consumed);
+  const auto peer_running = timing.Step(!video_first, nullptr, 22999999);
+  CHECK_FALSE(peer_running.frame);
+  CHECK(peer_running.wake_us == 23000000);
 }
 
-TEST_CASE("Syncer rejected first real frame retains the initial timeout",
+TEST_CASE("Syncer waits until the first real frame is accepted",
           "[syncer][backpressure]") {
   Syncer timing(VideoConfig());
   auto input = VideoInput(0);
@@ -290,23 +287,21 @@ TEST_CASE("Syncer rejected first real frame retains the initial timeout",
   REQUIRE_FALSE(rejected.consumed);
   const auto waiting = timing.Step(true, nullptr, 1500000);
   REQUIRE_FALSE(waiting.frame);
-  REQUIRE(waiting.wake_us == 4000000);
+  REQUIRE(waiting.wake_us == std::numeric_limits<std::int64_t>::max());
   REQUIRE(timing.Step(true, &input, 2000000).consumed);
   REQUIRE(timing.Step(true, nullptr, 2999999).wake_us == 3000000);
 }
 
 TEST_CASE("Syncer backup output does not restart the real-frame timeout",
           "[syncer][timing]") {
-  Syncer timing(VideoConfig());
-  REQUIRE_FALSE(timing.Step(true, nullptr, 4000000).frame);
-  const auto backups = DrainAt(timing, true, 6000000);
+  Syncer timing(MixedConfig());
+  auto audio = AudioInput(0);
+  REQUIRE(timing.Step(false, &audio, 0).consumed);
+  const auto backups = DrainAt(timing, true, 2000000);
   REQUIRE(backups.size() == 5);
-  const auto waiting = timing.Step(true, nullptr, 6000001);
+  const auto waiting = timing.Step(true, nullptr, 2000001);
   REQUIRE_FALSE(waiting.frame);
-  REQUIRE(waiting.wake_us == 6022000);
-  auto input = VideoInput(0);
-  REQUIRE(timing.Step(true, &input, 6100000).consumed);
-  REQUIRE(timing.Step(true, nullptr, 7099999).wake_us == 7100000);
+  REQUIRE(waiting.wake_us == 2022000);
 }
 
 TEST_CASE("Syncer audio backups contain actual silence including unsigned PCM",
@@ -316,13 +311,14 @@ TEST_CASE("Syncer audio backups contain actual silence including unsigned PCM",
                AV_SAMPLE_FMT_U8P, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP);
   const int channels = GENERATE(1, 2, 6);
   CAPTURE(format, channels);
-  auto config = AudioConfig(48000, format);
+  auto config = MixedConfig();
+  config.encoder.audio_sample_format = format;
   av_channel_layout_uninit(&config.encoder.audio_channel_layout);
   av_channel_layout_default(&config.encoder.audio_channel_layout, channels);
   Syncer timing(config);
-  REQUIRE_FALSE(timing.Step(false, nullptr, 0).frame);
-  REQUIRE_FALSE(timing.Step(false, nullptr, 4000000).frame);
-  auto output = timing.Step(false, nullptr, 6000000);
+  auto video = VideoInput(0);
+  REQUIRE(timing.Step(true, &video, 0).consumed);
+  auto output = timing.Step(false, nullptr, 2000000);
   REQUIRE(output.frame);
   const auto& frame = *output.frame;
   REQUIRE(frame->format == format);
@@ -610,31 +606,6 @@ TEST_CASE("Syncer consumes EOF and continues the live media timeline",
   REQUIRE(PtsUs(*resumed.frame) > PtsUs(backups.back()));
 }
 
-TEST_CASE("Syncer first real frame starts after the last emitted backup ends",
-          "[syncer][timing]") {
-  Syncer timing(VideoConfig());
-  REQUIRE_FALSE(timing.Step(true, nullptr, 4000000).frame);
-  std::vector<ffmpeg::Frame> backups;
-  std::int64_t now = 6000000;
-  for (; now <= 6500000; now += 22000) {
-    auto batch = DrainAt(timing, true, now);
-    for (auto& frame : batch) {
-      backups.push_back(std::move(frame));
-    }
-  }
-  now -= 22000;
-  REQUIRE_FALSE(backups.empty());
-  const auto& last = backups.back();
-  const auto previous_end = av_rescale_q(
-      last->pts + last->duration, last->time_base, AVRational{1, 1000000});
-  auto input = VideoInput(0);
-  auto first = timing.Step(true, &input, now);
-  REQUIRE(first.consumed);
-  REQUIRE(first.frame);
-  REQUIRE((*first.frame)->data[0][0] == 99);
-  REQUIRE(PtsUs(*first.frame) >= previous_end);
-}
-
 TEST_CASE("Syncer drops startup video covered by backup on the audio timeline",
           "[syncer][timing]") {
   Syncer timing(MixedConfig());
@@ -779,9 +750,9 @@ TEST_CASE("Syncer validates timing and enabled track configuration",
   config.options.freeze = -1us;
   REQUIRE_THROWS_AS(Syncer{config}, std::invalid_argument);
   config = VideoConfig();
-  config.options.initial_timeout = 0us;
+  config.options.timeout = 0us;
   REQUIRE_THROWS_AS(Syncer{config}, std::invalid_argument);
-  config.options.initial_timeout = -1us;
+  config.options.timeout = -1us;
   REQUIRE_THROWS_AS(Syncer{config}, std::invalid_argument);
 }
 
@@ -907,11 +878,12 @@ TEST_CASE(
 TEST_CASE("Syncer retries timeout backup immediately when output space returns",
           "[syncer][backpressure]") {
   const bool video = GENERATE(false, true);
-  Syncer syncer(video ? VideoConfig() : AudioConfig());
-  REQUIRE_FALSE(syncer.Step(video, nullptr, 4000000).frame);
+  Syncer syncer(MixedConfig());
+  auto first = video ? AudioInput(0) : VideoInput(0);
+  REQUIRE(syncer.Step(!video, &first, 0).consumed);
   std::int64_t rejected_pts = AV_NOPTS_VALUE;
   const auto rejected =
-      syncer.Step(video, nullptr, 6000000, [&](const ffmpeg::Frame& frame) {
+      syncer.Step(video, nullptr, 2000000, [&](const ffmpeg::Frame& frame) {
         rejected_pts = PtsUs(frame);
         return false;
       });
@@ -919,7 +891,7 @@ TEST_CASE("Syncer retries timeout backup immediately when output space returns",
   CHECK_FALSE(rejected.consumed);
   CHECK_FALSE(rejected.frame);
   CHECK(rejected_pts == kStart);
-  REQUIRE(rejected.wake_us == 6000000);
+  REQUIRE(rejected.wake_us == 2000000);
   int calls = 0;
   const auto accept = [&](const ffmpeg::Frame&) {
     ++calls;
@@ -927,7 +899,7 @@ TEST_CASE("Syncer retries timeout backup immediately when output space returns",
   };
   // Capacity can return during the rejected callback. No timer should delay
   // that notification, and the rejected frame must retain its original PTS.
-  const auto retried = syncer.Step(video, nullptr, 6000000, accept);
+  const auto retried = syncer.Step(video, nullptr, 2000000, accept);
   REQUIRE(retried.frame);
   CHECK(calls == 1);
   CHECK_FALSE(retried.blocked);
@@ -991,11 +963,8 @@ TEST_CASE("Syncer reset discards both shared timeline and frozen picture",
   syncer.Reset();
   const auto waiting = syncer.Step(true, nullptr, 1000000);
   REQUIRE_FALSE(waiting.frame);
-  REQUIRE(waiting.wake_us == 4000000);
-  REQUIRE_FALSE(syncer.Step(true, nullptr, 4000000).frame);
-  const auto backup = syncer.Step(true, nullptr, 6000000);
-  REQUIRE(backup.frame);
-  REQUIRE((*backup.frame)->data[0][0] == 7);
+  REQUIRE(waiting.wake_us == std::numeric_limits<std::int64_t>::max());
+  REQUIRE_FALSE(syncer.Step(true, nullptr, 20000000).frame);
 }
 
 TEST_CASE("Syncer rejects disabled tracks and malformed inputs", "[syncer]") {
@@ -1133,7 +1102,6 @@ TEST_CASE("Syncer generated freeze and backup frames have no source mapping",
   CHECK(mappings == 1);
   syncer.Reset();
   REQUIRE_FALSE(syncer.Step(true, nullptr, 0).frame);
-  REQUIRE_FALSE(syncer.Step(true, nullptr, 4000000).frame);
-  REQUIRE(syncer.Step(true, nullptr, 6000000).frame);
+  REQUIRE_FALSE(syncer.Step(true, nullptr, 20000000).frame);
   CHECK(mappings == 1);
 }
