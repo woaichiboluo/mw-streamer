@@ -36,7 +36,6 @@ namespace fs = std::filesystem;
 using mw::streamer::Recorder;
 using mw::streamer::RecorderConfig;
 using mw::streamer::RecorderState;
-using mw::streamer::RecorderTimestampMapping;
 
 class OutputDirectory final {
  public:
@@ -159,8 +158,14 @@ std::size_t DecodeCount(const ffmpeg::StreamInfo& stream,
   return count;
 }
 
-void CheckRecording(const std::string& path, const Media& source,
-                    const RecorderTimestampMapping* mapping = nullptr) {
+std::string ReadPlaylist(const std::string& path) {
+  std::ifstream input(fs::u8path(path));
+  REQUIRE(input);
+  return std::string(std::istreambuf_iterator<char>(input),
+                     std::istreambuf_iterator<char>());
+}
+
+void CheckRecording(const std::string& path, const Media& source) {
   const auto input = OpenMedia(path);
   REQUIRE(input->nb_streams == source.streams.size());
   std::vector<ffmpeg::Packet> packets;
@@ -172,9 +177,6 @@ void CheckRecording(const std::string& path, const Media& source,
   }
   REQUIRE(result == AVERROR_EOF);
   REQUIRE(packets.size() == source.packets.size());
-  std::vector<std::int64_t> original_start;
-  std::vector<std::int64_t> recorded_start;
-  const bool mpegts = fs::u8path(path).extension() == ".m3u8";
   for (const auto& original : source.streams) {
     const int index = av_find_best_stream(
         input.get(), original.codec_parameters.get()->codec_type, -1, -1,
@@ -187,60 +189,35 @@ void CheckRecording(const std::string& path, const Media& source,
     recorded.codec_parameters = ffmpeg::CodecParameters(*stream->codecpar);
     CHECK(recorded.codec_parameters.get()->codec_id ==
           original.codec_parameters.get()->codec_id);
-    // MPEG-TS keeps the AAC packets and does not carry MP4's trim metadata.
-    const bool decode_padding =
-        mpegts && stream->codecpar->codec_id == AV_CODEC_ID_AAC;
+    // Compare encoded content including AAC padding, independent of how each
+    // container represents the audio edit or trim.
+    const bool decode_padding = stream->codecpar->codec_id == AV_CODEC_ID_AAC;
     const auto original_count =
         DecodeCount(original, source.packets, decode_padding);
     REQUIRE(original_count > 0);
-    CHECK(DecodeCount(recorded, packets) == original_count);
-    const auto first_original = std::find_if(
-        source.packets.begin(), source.packets.end(), [&](const auto& item) {
-          return item->stream_index == original.stream_index;
-        });
-    const auto first_recorded = std::find_if(
-        packets.begin(), packets.end(),
-        [&](const auto& item) { return item->stream_index == index; });
-    REQUIRE(first_original != source.packets.end());
-    REQUIRE(first_recorded != packets.end());
-    if (mapping) {
-      const auto track = std::find_if(
-          mapping->tracks.begin(), mapping->tracks.end(),
-          [&](const auto& item) {
-            return item.input_stream_index == original.stream_index;
-          });
-      REQUIRE(track != mapping->tracks.end());
-      CHECK(track->file_stream_index == index);
-      CHECK(av_cmp_q(track->input_time_base, original.time_base) == 0);
-      CHECK(av_cmp_q(track->file_time_base, stream->time_base) == 0);
-      const auto offset =
-          av_rescale_q(mapping->origin_pts, mapping->origin_time_base,
-                       track->input_time_base);
-      const auto mapped =
-          av_rescale_q((*first_original)->pts - offset, track->input_time_base,
-                       track->file_time_base);
-      CHECK((*first_recorded)->pts >= mapped - 1);
-      CHECK((*first_recorded)->pts <= mapped + 1);
-    }
-    original_start.push_back(av_rescale_q((*first_original)->pts,
-                                          original.time_base, AV_TIME_BASE_Q));
-    recorded_start.push_back(av_rescale_q((*first_recorded)->pts,
-                                          recorded.time_base, AV_TIME_BASE_Q));
+    CHECK(DecodeCount(recorded, packets, decode_padding) == original_count);
+    const auto rescale = [&](std::int64_t timestamp) {
+      return av_rescale_q_rnd(
+          timestamp, original.time_base, recorded.time_base,
+          static_cast<AVRounding>(AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX));
+    };
+    auto original_packet = source.packets.begin();
     std::int64_t last_dts = AV_NOPTS_VALUE;
     for (const auto& recorded_packet : packets) {
       if (recorded_packet->stream_index != index) continue;
+      original_packet = std::find_if(
+          original_packet, source.packets.end(), [&](const auto& item) {
+            return item->stream_index == original.stream_index;
+          });
+      REQUIRE(original_packet != source.packets.end());
+      CHECK(recorded_packet->pts == rescale((*original_packet)->pts));
+      CHECK(recorded_packet->dts == rescale((*original_packet)->dts));
+      ++original_packet;
+
       REQUIRE(recorded_packet->dts != AV_NOPTS_VALUE);
       if (last_dts != AV_NOPTS_VALUE) CHECK(recorded_packet->dts > last_dts);
       last_dts = recorded_packet->dts;
     }
-  }
-  if (source.streams.size() == 2) {
-    // Both tracks must use a common origin; independently zeroing each track
-    // would erase the source's audio/video presentation offset.
-    const auto expected_offset = original_start[0] - original_start[1];
-    const auto actual_offset = recorded_start[0] - recorded_start[1];
-    CHECK(actual_offset >= expected_offset - 1000);
-    CHECK(actual_offset <= expected_offset + 1000);
   }
 }
 
@@ -303,11 +280,9 @@ TEST_CASE("Recorder writes independently decodable fragmented MP4",
   const OutputDirectory output;
   Recorder recorder;
   CHECK(recorder.status().state == RecorderState::kStopped);
-  CHECK_FALSE(recorder.timestamp_mapping());
   CHECK_FALSE(recorder.TrySubmitPacket(media.packets.front()));
   const auto path = output.File("record.mp4");
   REQUIRE(recorder.Start(media.streams, RecorderConfig{path}));
-  CHECK_FALSE(recorder.timestamp_mapping());
   CHECK_FALSE(
       recorder.Start(media.streams, RecorderConfig{output.File("other.mp4")}));
   const auto original = media.packets.front().Clone();
@@ -330,17 +305,10 @@ TEST_CASE("Recorder writes independently decodable fragmented MP4",
   REQUIRE(media.packets.front()->size == original->size);
   CHECK(std::equal(original->data, original->data + original->size,
                    media.packets.front()->data));
-  const auto mapping = recorder.timestamp_mapping();
-  REQUIRE(mapping);
-  CHECK(mapping->tracks.size() == media.streams.size());
-  CHECK(av_compare_ts(mapping->origin_pts, mapping->origin_time_base, 10,
-                      AVRational{1, 1}) == 0);
-  CheckRecording(path, media, &*mapping);
+  CheckRecording(path, media);
   REQUIRE(
       recorder.Start(media.streams, RecorderConfig{output.File("next.mp4")}));
-  CHECK_FALSE(recorder.timestamp_mapping());
   recorder.Stop();
-  CHECK_FALSE(recorder.timestamp_mapping());
 }
 
 TEST_CASE("Recorder transcodes PCM audio only where the container requires it",
@@ -384,14 +352,6 @@ TEST_CASE("Recorder transcodes PCM audio only where the container requires it",
   INFO(status.error);
   REQUIRE(status.state == RecorderState::kStopped);
   CHECK(status.dropped_packets == 0);
-  const auto mapping = recorder.timestamp_mapping();
-  REQUIRE(mapping);
-  CHECK(av_compare_ts(mapping->origin_pts, mapping->origin_time_base, start,
-                      stream.time_base) == 0);
-  REQUIRE(mapping->tracks.size() == 1);
-  CHECK(mapping->tracks.front().input_stream_index == stream.stream_index);
-  CHECK(av_cmp_q(mapping->tracks.front().input_time_base, stream.time_base) ==
-        0);
 
   const auto input = OpenMedia(path);
   REQUIRE(input->nb_streams == 1);
@@ -419,6 +379,15 @@ TEST_CASE("Recorder transcodes PCM audio only where the container requires it",
     packet.Unref();
   }
   REQUIRE(result == AVERROR_EOF);
+  REQUIRE_FALSE(packets.empty());
+  const auto recorded_start =
+      av_rescale_q(packets.front()->pts, audio->time_base, stream.time_base);
+  const auto encoder_delay =
+      transcode ? av_rescale_q(1024, {1, audio->codecpar->sample_rate},
+                               stream.time_base)
+                : 0;
+  CHECK(recorded_start >= start - encoder_delay);
+  CHECK(recorded_start <= start);
   CHECK(DecodeCount(recorded, packets) > 0);
   const auto expected_samples = av_rescale(
       kPackets * kSamplesPerPacket, audio->codecpar->sample_rate, kSampleRate);
@@ -468,10 +437,6 @@ TEST_CASE("Recorder copies MP3 into MPEG-TS HLS and MP4",
   INFO(status.error);
   REQUIRE(status.state == RecorderState::kStopped);
   CHECK(status.dropped_packets == 0);
-  const auto mapping = recorder.timestamp_mapping();
-  REQUIRE(mapping);
-  CHECK(av_compare_ts(mapping->origin_pts, mapping->origin_time_base, start,
-                      stream.time_base) == 0);
 
   const auto input = OpenMedia(path);
   REQUIRE(input->nb_streams == 1);
@@ -487,6 +452,11 @@ TEST_CASE("Recorder copies MP3 into MPEG-TS HLS and MP4",
   while ((result = av_read_frame(input.get(), packet.get())) >= 0) {
     REQUIRE(packet->size == kFrameBytes);
     CHECK(std::equal(source->data, source->data + kFrameBytes, packet->data));
+    const auto timestamp =
+        start + static_cast<std::int64_t>(packets.size()) * source->duration;
+    CHECK(packet->pts ==
+          av_rescale_q(timestamp, stream.time_base, recorded.time_base));
+    CHECK(packet->dts == packet->pts);
     packets.push_back(packet.Ref());
     packet.Unref();
   }
@@ -514,13 +484,7 @@ TEST_CASE("Recorder publishes MPEG-TS HLS EVENT while recording",
   }
   INFO(recorder.status().error);
   REQUIRE(fs::exists(fs::u8path(path)));
-  const auto read_playlist = [](const std::string& filename) {
-    std::ifstream input(fs::u8path(filename));
-    REQUIRE(input);
-    return std::string(std::istreambuf_iterator<char>(input),
-                       std::istreambuf_iterator<char>());
-  };
-  const auto live_playlist = read_playlist(path);
+  const auto live_playlist = ReadPlaylist(path);
   CHECK(live_playlist.find("#EXT-X-TARGETDURATION:5\n") != std::string::npos);
   CHECK(live_playlist.find("#EXT-X-MAP") == std::string::npos);
   CHECK(live_playlist.find("input_00000.ts") != std::string::npos);
@@ -535,13 +499,60 @@ TEST_CASE("Recorder publishes MPEG-TS HLS EVENT while recording",
   recorder.Stop();
   INFO(recorder.status().error);
   REQUIRE(recorder.status().state == RecorderState::kStopped);
-  CHECK(read_playlist(path).find("#EXT-X-ENDLIST") != std::string::npos);
-  const auto mapping = recorder.timestamp_mapping();
-  REQUIRE(mapping);
-  CheckRecording(path, media, &*mapping);
+  const auto final_playlist = ReadPlaylist(path);
+  CHECK(final_playlist.find("#EXT-X-ENDLIST") != std::string::npos);
+  CHECK(final_playlist.find("#EXT-X-START:") == std::string::npos);
+  CheckRecording(path, media);
 
   config.path = output.File("invalid.mp4");
   CHECK_THROWS_AS(recorder.Start(media.streams, config), std::invalid_argument);
+}
+
+TEST_CASE("Recorder keeps video preroll and publishes the visible HLS start",
+          "[recorder][integration][hls]") {
+  Media media(true, false, "h265_video.mp4");
+  const auto time_base = media.streams.front().time_base;
+  const auto shift = av_rescale_q(102, {1, 10}, time_base);
+  for (auto& packet : media.packets) {
+    REQUIRE(packet->pts != AV_NOPTS_VALUE);
+    REQUIRE(packet->dts != AV_NOPTS_VALUE);
+    packet->pts -= shift;
+    packet->dts -= shift;
+    if (packet->pts < 0) packet->flags |= AV_PKT_FLAG_DISCARD;
+  }
+  // The first positive PTS in packet order precedes the visible PTS of zero
+  // because the stream is reordered.
+  REQUIRE(media.packets.size() >= 3);
+  REQUIRE(media.packets[0]->pts < 0);
+  REQUIRE(media.packets[1]->pts > 0);
+  REQUIRE(media.packets[2]->pts == 0);
+
+  const OutputDirectory output;
+  const auto path = output.File("preroll.m3u8");
+  Recorder recorder;
+  REQUIRE(recorder.Start(media.streams, RecorderConfig{path}));
+  for (const auto& packet : media.packets) {
+    REQUIRE(recorder.TrySubmitPacket(packet));
+  }
+  recorder.Stop();
+
+  const auto status = recorder.status();
+  INFO(status.error);
+  REQUIRE(status.state == RecorderState::kStopped);
+  CHECK(status.written_packets == media.packets.size());
+  const auto playlist = ReadPlaylist(path);
+  constexpr auto kStartTag = "#EXT-X-START:TIME-OFFSET=";
+  const auto start = playlist.find(kStartTag);
+  REQUIRE(start != std::string::npos);
+  const auto offset = start + std::char_traits<char>::length(kStartTag);
+  CHECK(std::stod(playlist.substr(offset)) == 0.2);
+  CHECK(playlist.find(",PRECISE=YES", offset) < playlist.find('\n', offset));
+  CHECK(playlist.find("#EXT-X-ENDLIST") != std::string::npos);
+
+  // MPEG-TS stores these frames without the MP4 demuxer's discard flag.
+  // Compare the whole recording, including its negative-PTS packets.
+  for (auto& packet : media.packets) packet->flags &= ~AV_PKT_FLAG_DISCARD;
+  CheckRecording(path, media);
 }
 
 TEST_CASE("Recorder packages H265 and per-frame SEI into HLS VOD",
@@ -580,14 +591,9 @@ TEST_CASE("Recorder packages H265 and per-frame SEI into HLS VOD",
   INFO(status.error);
   REQUIRE(status.state == RecorderState::kStopped);
   CHECK(status.written_packets == media.packets.size());
-  const auto mapping = recorder.timestamp_mapping();
-  REQUIRE(mapping);
-  CheckRecording(path, media, &*mapping);
+  CheckRecording(path, media);
 
-  std::ifstream playlist_file(fs::u8path(path));
-  REQUIRE(playlist_file);
-  const std::string playlist((std::istreambuf_iterator<char>(playlist_file)),
-                             std::istreambuf_iterator<char>());
+  const auto playlist = ReadPlaylist(path);
   CHECK(playlist.find("#EXT-X-PLAYLIST-TYPE:VOD") != std::string::npos);
   CHECK(playlist.find("#EXT-X-ENDLIST") != std::string::npos);
   CHECK(playlist.find("#EXT-X-MAP") == std::string::npos);
@@ -815,9 +821,7 @@ TEST_CASE("Recorder converts ADTS AAC into decodable fragmented MP4",
   auto adts_source = original;
   adts_source.streams.front().time_base = stream.time_base;
   adts_source.packets = std::move(snapshots);
-  const auto mapping = recorder.timestamp_mapping();
-  REQUIRE(mapping);
-  CheckRecording(path, adts_source, &*mapping);
+  CheckRecording(path, adts_source);
 }
 
 TEST_CASE("Recorder Drain finalizes asynchronously before Stop joins",

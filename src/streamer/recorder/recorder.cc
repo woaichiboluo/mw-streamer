@@ -1,10 +1,14 @@
 #include "mw/streamer/recorder/recorder.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -91,6 +95,33 @@ bool CanCopyAudio(const AVCodecParameters& codec, bool hls) {
   return avformat_query_codec(format, codec.codec_id, FF_COMPLIANCE_NORMAL) > 0;
 }
 
+void WritePlaylistStart(const std::filesystem::path& playlist, double seconds) {
+  std::ifstream input(playlist, std::ios::binary);
+  if (!input) throw std::runtime_error("Recorder 无法打开 HLS 播放列表");
+  std::string contents{std::istreambuf_iterator<char>(input), {}};
+  input.close();
+  const auto header_end = contents.find('\n');
+  if (header_end == std::string::npos || contents.compare(0, 7, "#EXTM3U") != 0)
+    throw std::runtime_error("Recorder HLS 播放列表缺少标头");
+  contents.insert(
+      header_end + 1,
+      fmt::format("#EXT-X-START:TIME-OFFSET={:.6f},PRECISE=YES\n", seconds));
+  auto temporary = playlist;
+  temporary += ".start.tmp";
+  try {
+    std::ofstream output(temporary, std::ios::binary);
+    output.write(contents.data(),
+                 static_cast<std::streamsize>(contents.size()));
+    output.close();
+    if (!output) throw std::runtime_error("Recorder 无法写入 HLS 播放起点");
+    std::filesystem::rename(temporary, playlist);
+  } catch (...) {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    throw;
+  }
+}
+
 }  // namespace
 
 class Recorder::Impl final {
@@ -110,7 +141,6 @@ class Recorder::Impl final {
     streams_ = streams;
     config_ = std::move(config);
     status_ = {};
-    timestamp_mapping_.reset();
     status_.state = RecorderState::kRunning;
     last_warning_ = {};
     MW_LOG_DEBUG(
@@ -169,11 +199,6 @@ class Recorder::Impl final {
     return status_;
   }
 
-  std::optional<RecorderTimestampMapping> timestamp_mapping() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return timestamp_mapping_;
-  }
-
   void Drain() noexcept {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -197,8 +222,13 @@ class Recorder::Impl final {
   void Run() noexcept {
     try {
       auto output_streams = streams_;
-      const bool hls =
-          std::filesystem::u8path(config_.path).extension() == ".m3u8";
+      const auto path = std::filesystem::u8path(config_.path);
+      const bool hls = path.extension() == ".m3u8";
+      const auto video = std::find_if(
+          streams_.begin(), streams_.end(), [](const auto& stream) {
+            return stream.codec_parameters.get()->codec_type ==
+                   AVMEDIA_TYPE_VIDEO;
+          });
       const ffmpeg::StreamInfo* audio_source = nullptr;
       std::optional<internal::AudioTranscoder> audio;
       for (std::size_t i = 0; i < streams_.size(); ++i) {
@@ -215,24 +245,36 @@ class Recorder::Impl final {
                     "Recorder 录制音频转码: stream={} codec={} -> aac",
                     source.stream_index, avcodec_get_name(codec->codec_id));
       }
-      internal::PacketFileWriter writer(output_streams, config_.path, true,
+      internal::PacketFileWriter writer(output_streams, config_.path, false,
                                         config_.hls_event_playlist);
-      const auto save_mapping = [&] {
-        if (timestamp_mapping_) return;
-        auto mapping = writer.timestamp_mapping();
-        if (mapping && audio_source) {
-          for (auto& track : mapping->tracks) {
-            if (track.input_stream_index == audio_source->stream_index)
-              track.input_time_base = audio_source->time_base;
-          }
-        }
-        timestamp_mapping_ = std::move(mapping);
-      };
+      constexpr AVRational kTsTimeBase{1, 90000};
+      std::optional<std::int64_t> playlist_origin;
+      std::optional<std::int64_t> first_presentable;
+      bool video_has_preroll = false;
       const internal::AudioTranscoder::OnPacket write =
           [&](ffmpeg::Packet packet) {
+            if (hls && video != streams_.end() &&
+                packet->pts != AV_NOPTS_VALUE) {
+              const auto stream = std::find_if(
+                  output_streams.begin(), output_streams.end(),
+                  [&](const auto& item) {
+                    return item.stream_index == packet->stream_index;
+                  });
+              const auto pts =
+                  av_rescale_q(packet->pts, stream->time_base, kTsTimeBase);
+              if (!playlist_origin || pts < *playlist_origin)
+                playlist_origin = pts;
+              if (packet->stream_index == video->stream_index) {
+                if (packet->pts < 0) {
+                  video_has_preroll = true;
+                } else if (!(packet->flags & AV_PKT_FLAG_DISCARD) &&
+                           (!first_presentable || pts < *first_presentable)) {
+                  first_presentable = pts;
+                }
+              }
+            }
             writer.Write(std::move(packet));
             std::lock_guard<std::mutex> lock(mutex_);
-            save_mapping();
             ++status_.written_packets;
             MW_LOG_TRACE("streamer",
                          "Recorder 完成写包: instance={} written={} queue={} "
@@ -264,7 +306,6 @@ class Recorder::Impl final {
         }
         if (audio_source &&
             (*packet)->stream_index == audio_source->stream_index) {
-          writer.SetOriginFrom(*packet->get(), *audio_source);
           audio->Write(*packet, write);
         } else {
           write(std::move(*packet));
@@ -272,9 +313,14 @@ class Recorder::Impl final {
       }
       if (audio) audio->Finish(write);
       writer.Finish();
+      if (video_has_preroll && first_presentable) {
+        const double offset =
+            (static_cast<double>(*first_presentable) - *playlist_origin) *
+            av_q2d(kTsTimeBase);
+        WritePlaylistStart(path, offset);
+      }
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        save_mapping();
         status_.state = RecorderState::kStopped;
         MW_LOG_DEBUG("streamer",
                      "Recorder 排空完成: instance={} written={} dropped={} "
@@ -328,7 +374,6 @@ class Recorder::Impl final {
   std::vector<ffmpeg::StreamInfo> streams_;
   RecorderConfig config_;
   RecorderStatus status_;
-  std::optional<RecorderTimestampMapping> timestamp_mapping_;
   std::shared_ptr<OnError> on_error_;
   std::chrono::steady_clock::time_point last_warning_{};
   Thread worker_;
@@ -351,10 +396,6 @@ bool Recorder::TrySubmitPacket(const ffmpeg::Packet& packet) {
 }
 
 RecorderStatus Recorder::status() const { return impl_->status(); }
-
-std::optional<RecorderTimestampMapping> Recorder::timestamp_mapping() const {
-  return impl_->timestamp_mapping();
-}
 
 void Recorder::Drain() noexcept { impl_->Drain(); }
 

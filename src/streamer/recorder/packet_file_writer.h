@@ -25,7 +25,6 @@ extern "C" {
 #include "mw/streamer/ffmpeg/error.h"
 #include "mw/streamer/ffmpeg/packet.h"
 #include "mw/streamer/ffmpeg/stream_info.h"
-#include "mw/streamer/recorder/recorder.h"
 
 namespace mw::streamer::internal {
 
@@ -84,8 +83,8 @@ class PacketFileWriter final {
     }
     ffmpeg::AvDictionary options;
     if (hls_) {
-      // The recorder already subtracts the presentation origin. In particular,
-      // a negative first video DTS due to B frames must not shift it again.
+      // Keep the timestamps supplied to the MPEG-TS muxer, including negative
+      // DTS due to video reordering.
       context_->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
       options.Set("hls_playlist_type", hls_event_playlist ? "event" : "vod");
       options.Set("hls_segment_type", "mpegts");
@@ -115,35 +114,6 @@ class PacketFileWriter final {
 
   PacketFileWriter(const PacketFileWriter&) = delete;
   PacketFileWriter& operator=(const PacketFileWriter&) = delete;
-
-  // Use the first source packet even if transcoding delays its output.
-  void SetOriginFrom(const AVPacket& packet, const ffmpeg::StreamInfo& stream) {
-    if (!normalize_timestamps_ || origin_) return;
-    origin_ = packet.pts != AV_NOPTS_VALUE ? packet.pts : packet.dts;
-    origin_base_ = stream.time_base;
-    // Padding is decoded but not presented. Keep it before presentation zero.
-    const auto* codec = stream.codec_parameters.get();
-    std::size_t size = 0;
-    const auto* skip =
-        av_packet_get_side_data(&packet, AV_PKT_DATA_SKIP_SAMPLES, &size);
-    if (skip && size >= 4 && codec->sample_rate > 0) {
-      *origin_ +=
-          av_rescale_q(AV_RL32(skip), {1, codec->sample_rate}, origin_base_);
-    }
-  }
-
-  std::optional<RecorderTimestampMapping> timestamp_mapping() const {
-    if (!origin_ || !wrote_packet_) return std::nullopt;
-    RecorderTimestampMapping mapping{*origin_, origin_base_, {}};
-    mapping.tracks.reserve(streams_.size());
-    for (std::size_t index = 0; index < streams_.size(); ++index) {
-      const auto& input = streams_[index];
-      const auto* file = context_->streams[index];
-      mapping.tracks.push_back(
-          {input.stream_index, file->index, input.time_base, file->time_base});
-    }
-    return mapping;
-  }
 
   void Write(ffmpeg::Packet packet) {
     const auto found =
@@ -193,6 +163,21 @@ class PacketFileWriter final {
   }
 
  private:
+  void SetOriginFrom(const AVPacket& packet, const ffmpeg::StreamInfo& stream) {
+    if (origin_) return;
+    origin_ = packet.pts != AV_NOPTS_VALUE ? packet.pts : packet.dts;
+    origin_base_ = stream.time_base;
+    // Padding is decoded but not presented. Keep it before presentation zero.
+    const auto* codec = stream.codec_parameters.get();
+    std::size_t size = 0;
+    const auto* skip =
+        av_packet_get_side_data(&packet, AV_PKT_DATA_SKIP_SAMPLES, &size);
+    if (skip && size >= 4 && codec->sample_rate > 0) {
+      *origin_ +=
+          av_rescale_q(AV_RL32(skip), {1, codec->sample_rate}, origin_base_);
+    }
+  }
+
   void WriteAudio(AVPacket* packet) {
     // Also handle HLS/TS packets that retain ADTS despite having global ASC.
     FfmpegException::throwIfError(
@@ -224,7 +209,6 @@ class PacketFileWriter final {
         av_interleaved_write_frame(context_.get(), packet.get()),
         "写入录像编码包");
     CheckIo();
-    wrote_packet_ = true;
   }
 
   void CheckIo() const {
@@ -240,7 +224,6 @@ class PacketFileWriter final {
   std::size_t audio_index_ = 0;
   std::optional<std::int64_t> origin_;
   AVRational origin_base_{0, 1};
-  bool wrote_packet_ = false;
 };
 
 }  // namespace mw::streamer::internal
