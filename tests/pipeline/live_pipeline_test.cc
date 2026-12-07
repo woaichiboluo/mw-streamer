@@ -778,7 +778,7 @@ PushedAv ReadPushedAv(const std::string& url) {
     REQUIRE((packet->stream_index == video || packet->stream_index == audio));
     packet->time_base = input->streams[packet->stream_index]->time_base;
     packet->stream_index = packet->stream_index == video ? 0 : 1;
-    ++counts[packet->stream_index];
+    ++counts[static_cast<std::size_t>(packet->stream_index)];
     pushed.packets.push_back(std::move(packet));
   }
   CHECK(counts[0] >= 75);

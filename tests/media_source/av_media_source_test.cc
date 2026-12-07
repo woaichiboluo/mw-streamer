@@ -777,7 +777,7 @@ TEST_CASE("AvMediaSource replays source video in frame order",
   for (std::size_t generation = 0; generation < generations; ++generation) {
     CAPTURE(generation);
     std::uint64_t index = 0;
-    REQUIRE(WaitFor([&] {
+    const bool reached_eof = WaitFor([&] {
       REQUIRE(input.status().state != AvMediaSourceState::kFailed);
       const auto original = input.TryReadVideo();
       if (original.status == AvDecoderReadStatus::kNull) return false;
@@ -818,7 +818,8 @@ TEST_CASE("AvMediaSource replays source video in frame order",
         CHECK_THROWS_AS(input.ReplayVideoFrame(generation, 1),
                         std::out_of_range);
       return false;
-    }));
+    });
+    REQUIRE(reached_eof);
     CHECK(index == expected.size());
     CHECK_THROWS_AS(input.ReplayVideoFrame(generation, index),
                     std::out_of_range);

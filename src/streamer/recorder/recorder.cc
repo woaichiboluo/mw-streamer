@@ -314,9 +314,9 @@ class Recorder::Impl final {
       if (audio) audio->Finish(write);
       writer.Finish();
       if (video_has_preroll && first_presentable) {
-        const double offset =
-            (static_cast<double>(*first_presentable) - *playlist_origin) *
-            av_q2d(kTsTimeBase);
+        const double offset = (static_cast<double>(*first_presentable) -
+                               static_cast<double>(*playlist_origin)) *
+                              av_q2d(kTsTimeBase);
         WritePlaylistStart(path, offset);
       }
       {
