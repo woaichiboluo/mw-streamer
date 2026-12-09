@@ -22,6 +22,14 @@ struct NalPosition {
   std::size_t header;
 };
 
+enum class VideoPacketStatus {
+  kValid,
+  kUnsupportedCodec,
+  kEmpty,
+  kInvalidFraming,
+  kInvalidHeader,
+};
+
 template <typename Codec>
 int NalLengthSize(const Codec& codec) {
   if (!codec.extradata || codec.extradata_size == 0 || codec.extradata[0] != 1)
@@ -78,21 +86,24 @@ std::optional<NalPosition> FindStartCode(const std::uint8_t* data,
   return std::nullopt;
 }
 
-std::optional<NalPosition> ReadAnnexB(const std::uint8_t* data,
-                                      std::size_t size, bool hevc) {
+VideoPacketStatus ReadAnnexB(const std::uint8_t* data, std::size_t size,
+                             bool hevc,
+                             std::optional<NalPosition>& first_slice) {
   auto nal = FindStartCode(data, size, 0);
   if (!nal || std::any_of(data, data + nal->prefix,
                           [](std::uint8_t byte) { return byte != 0; })) {
-    throw std::invalid_argument("SEI 需要有效的 Annex B 或长度前缀视频包");
+    return VideoPacketStatus::kInvalidFraming;
   }
   while (nal) {
-    if (!ValidHeader(data + nal->header, size - nal->header, hevc)) {
-      throw std::invalid_argument("SEI 视频包的 NAL 头无效");
-    }
-    if (IsVcl(data + nal->header, hevc)) return nal;
-    nal = FindStartCode(data, size, nal->header + (hevc ? 2 : 1));
+    const auto next = FindStartCode(data, size, nal->header);
+    const auto end = next ? next->prefix : size;
+    const auto* header = data + nal->header;
+    if (!ValidHeader(header, end - nal->header, hevc))
+      return VideoPacketStatus::kInvalidHeader;
+    if (!first_slice && IsVcl(header, hevc)) first_slice = nal;
+    nal = next;
   }
-  return std::nullopt;
+  return VideoPacketStatus::kValid;
 }
 
 class RbspWriter final {
@@ -123,26 +134,46 @@ class RbspWriter final {
 };
 
 template <typename Codec>
-std::optional<NalPosition> FindVideoSlice(const ffmpeg::Packet& packet,
-                                          const Codec& codec,
-                                          int& length_size) {
+VideoPacketStatus ReadVideoPacket(const ffmpeg::Packet& packet,
+                                  const Codec& codec, int& length_size,
+                                  std::optional<NalPosition>& first_slice) {
   const bool hevc = codec.codec_id == AV_CODEC_ID_HEVC;
   if (!hevc && codec.codec_id != AV_CODEC_ID_H264)
-    throw std::invalid_argument("仅支持将 SEI 写入 H.264 和 H.265 视频包");
+    return VideoPacketStatus::kUnsupportedCodec;
   if (!packet.get() || packet->size <= 0 || !packet->data)
-    throw std::invalid_argument("SEI 需要非空视频包");
+    return VideoPacketStatus::kEmpty;
 
   const auto size = static_cast<std::size_t>(packet->size);
   length_size = NalLengthSize(codec);
-  std::optional<NalPosition> first_slice;
   // Try the configured framing first. Four length bytes may themselves start
   // with 00 00 01, which must not be mistaken for Annex B.
-  if (length_size == 0 ||
-      !ReadLengthPrefixed(packet->data, size, length_size, hevc, first_slice)) {
-    first_slice = ReadAnnexB(packet->data, size, hevc);
-    length_size = 0;
+  if (length_size != 0 &&
+      ReadLengthPrefixed(packet->data, size, length_size, hevc, first_slice))
+    return VideoPacketStatus::kValid;
+
+  length_size = 0;
+  first_slice.reset();
+  return ReadAnnexB(packet->data, size, hevc, first_slice);
+}
+
+template <typename Codec>
+std::optional<NalPosition> FindVideoSlice(const ffmpeg::Packet& packet,
+                                          const Codec& codec,
+                                          int& length_size) {
+  std::optional<NalPosition> first_slice;
+  switch (ReadVideoPacket(packet, codec, length_size, first_slice)) {
+    case VideoPacketStatus::kValid:
+      return first_slice;
+    case VideoPacketStatus::kUnsupportedCodec:
+      throw std::invalid_argument("仅支持将 SEI 写入 H.264 和 H.265 视频包");
+    case VideoPacketStatus::kEmpty:
+      throw std::invalid_argument("SEI 需要非空视频包");
+    case VideoPacketStatus::kInvalidFraming:
+      throw std::invalid_argument("SEI 需要有效的 Annex B 或长度前缀视频包");
+    case VideoPacketStatus::kInvalidHeader:
+      throw std::invalid_argument("SEI 视频包的 NAL 头无效");
   }
-  return first_slice;
+  return std::nullopt;
 }
 
 template <typename Codec>
@@ -215,6 +246,18 @@ bool AppendSei(ffmpeg::Packet& packet, const Codec& codec,
 }
 
 }  // namespace
+
+bool IsValidVideoPacket(const ffmpeg::Packet& packet,
+                        const ffmpeg::CodecParameters& codec) noexcept {
+  const auto* parameters = codec.get();
+  if (!parameters) return false;
+  int length_size = 0;
+  std::optional<NalPosition> first_slice;
+  const auto status =
+      ReadVideoPacket(packet, *parameters, length_size, first_slice);
+  return status == VideoPacketStatus::kValid ||
+         status == VideoPacketStatus::kUnsupportedCodec;
+}
 
 void WriteSei(ffmpeg::Packet& packet, const AVCodecContext& codec,
               const std::vector<std::vector<std::uint8_t>>& messages) {

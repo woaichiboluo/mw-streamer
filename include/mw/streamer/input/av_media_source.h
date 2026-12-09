@@ -143,6 +143,9 @@ class MW_STREAMER_API AvMediaSource final {
   void Stop() noexcept;
 
  private:
+  friend class OfflinePipeline;
+  AvMediaSource(const ffmpeg::HwDeviceContext& device,
+                AvMediaSourceConfig config, bool discard_corrupt_video);
   class Impl;
   std::unique_ptr<Impl> impl_;
 };

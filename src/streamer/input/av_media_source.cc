@@ -13,6 +13,7 @@
 #include "mw/streamer/ffmpeg/error.h"
 #include "mw/streamer/platform/thread.h"
 #include "mw/streamer/platform/wait_signal.h"
+#include "streamer/ffmpeg/sei_packet.h"
 #include "streamer/input/source_video_replay.h"
 
 namespace mw::streamer {
@@ -59,8 +60,11 @@ const char* StateName(AvMediaSourceState state) {
 class AvMediaSource::Impl final {
  public:
   Impl(AvMediaSourceConfig config,
-       const ffmpeg::HwDeviceContext* device = nullptr)
-      : config_(std::move(config)), proxy_(config_.proxy) {
+       const ffmpeg::HwDeviceContext* device = nullptr,
+       bool discard_corrupt_video = false)
+      : config_(std::move(config)),
+        discard_corrupt_video_(discard_corrupt_video),
+        proxy_(config_.proxy) {
     ValidateDecoderConfig(config_.video_decoder);
     ValidateDecoderConfig(config_.audio_decoder);
     if (device) device_ = device->Ref();
@@ -256,6 +260,7 @@ class AvMediaSource::Impl final {
     // Input description at the last dispatch, used to detect reopens.
     std::shared_ptr<const AvInputInfo> dispatched_info;
     std::uint64_t generation = 0;
+    std::size_t skipped_video_packets = 0;
     std::unique_ptr<AvDecoder> video;
     std::unique_ptr<AvDecoder> audio;
   };
@@ -499,6 +504,31 @@ class AvMediaSource::Impl final {
     return true;
   }
 
+  bool RejectCorruptVideo(Session& session, const ffmpeg::Packet& packet,
+                          const ffmpeg::CodecParameters& codec) const {
+    const auto id = codec.get()->codec_id;
+    if (id != AV_CODEC_ID_H264 && id != AV_CODEC_ID_HEVC) return false;
+    const auto flags = packet->flags;
+    const bool valid = !(flags & AV_PKT_FLAG_CORRUPT) &&
+                       internal::IsValidVideoPacket(packet, codec);
+    if (!valid ||
+        (session.skipped_video_packets && !(flags & AV_PKT_FLAG_KEY))) {
+      if (session.skipped_video_packets++ == 0)
+        MW_LOG_WARNING(
+            "streamer",
+            "离线输入视频包损坏，跳过至下一个有效关键帧: pts={} dts={}",
+            packet->pts, packet->dts);
+      return true;
+    }
+    if (session.skipped_video_packets) {
+      MW_LOG_WARNING("streamer",
+                     "离线输入从关键帧恢复: pts={} skipped_video_packets={}",
+                     packet->pts, session.skipped_video_packets);
+      session.skipped_video_packets = 0;
+    }
+    return false;
+  }
+
   bool Dispatch(std::shared_ptr<Session>& session) {
     auto result = proxy_.ReadPacketOrStateChange();
     if (result.status == AvInputReadStatus::kNull) return false;
@@ -515,6 +545,7 @@ class AvMediaSource::Impl final {
     }
     if (reopened) {
       if (replay_) replay_->Finish(session->generation - 1);
+      session->skipped_video_packets = 0;
       // Every reopened input starts a new generation, including normal loops.
       // Wake observers before either blocking Reset submission. Queued frames
       // and EOF retain their own generation until consumers reach new input.
@@ -540,6 +571,10 @@ class AvMediaSource::Impl final {
       auto* decoder = video ? session->video.get() : session->audio.get();
       if (!decoder)
         throw std::logic_error("AvMediaSource Packet 缺少对应 Decoder");
+      if (discard_corrupt_video_ && video &&
+          RejectCorruptVideo(*session, *result.packet,
+                             decoder->stream_info().codec_parameters))
+        return true;
       if (on_packet_) {
         on_packet_(*result.packet);
         CheckFailure();
@@ -642,6 +677,7 @@ class AvMediaSource::Impl final {
   }
 
   AvMediaSourceConfig config_;
+  const bool discard_corrupt_video_;
   std::optional<ffmpeg::HwDeviceContext> device_;
   std::unique_ptr<internal::SourceVideoReplay> replay_;
   AvInputProxy proxy_;
@@ -668,7 +704,12 @@ AvMediaSource::AvMediaSource(AvMediaSourceConfig config)
     : impl_(std::make_unique<Impl>(std::move(config))) {}
 AvMediaSource::AvMediaSource(const ffmpeg::HwDeviceContext& device,
                              AvMediaSourceConfig config)
-    : impl_(std::make_unique<Impl>(std::move(config), &device)) {}
+    : AvMediaSource(device, std::move(config), false) {}
+AvMediaSource::AvMediaSource(const ffmpeg::HwDeviceContext& device,
+                             AvMediaSourceConfig config,
+                             bool discard_corrupt_video)
+    : impl_(std::make_unique<Impl>(std::move(config), &device,
+                                   discard_corrupt_video)) {}
 AvMediaSource::~AvMediaSource() = default;
 void AvMediaSource::SetOnStateChanged(OnStateChanged callback) {
   impl_->SetOnStateChanged(std::move(callback));

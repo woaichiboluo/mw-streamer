@@ -73,6 +73,8 @@ class MW_STREAMER_API OfflinePipeline final {
   ffmpeg::Frame ReplayVideoFrame(std::uint64_t generation,
                                  std::uint64_t frame_index);
   // Observes input packets on the source controller, concurrently with filters.
+  // Damaged H.264/HEVC packets and dependent video before the next valid key
+  // packet are excluded. Other input packets retain their source timestamps.
   // Input storage is read-only; Ref() retains it. Exceptions fail the pipeline.
   void SetOnInputPacket(OnPacket callback);
   // First unrecoverable error, including filter/reset/stop/startup failures.

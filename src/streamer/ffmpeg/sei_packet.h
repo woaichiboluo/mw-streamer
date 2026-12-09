@@ -12,6 +12,10 @@ extern "C" {
 
 namespace mw::streamer::internal {
 
+// Checks NAL framing and headers for H.264/HEVC. Other codecs pass through.
+bool IsValidVideoPacket(const ffmpeg::Packet& packet,
+                        const ffmpeg::CodecParameters& codec) noexcept;
+
 // Inserts a prefix SEI NAL before the first coded slice of the access unit.
 // Each message contains its 16-byte UUID followed by the unescaped payload.
 // Packets containing no coded slices are left unchanged.

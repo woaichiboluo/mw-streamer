@@ -1,5 +1,6 @@
 #include "mw/streamer/pipeline/offline_pipeline.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -206,6 +208,41 @@ class TemporaryAudio final {
   fs::path path_;
 };
 
+class TemporaryVideoCopy final {
+ public:
+  explicit TemporaryVideoCopy(const std::string& source)
+      : path_(
+            fs::temp_directory_path() /
+            ("mw-offline-video-" +
+             std::to_string(
+                 std::chrono::steady_clock::now().time_since_epoch().count()) +
+             ".mp4")) {
+    REQUIRE(fs::copy_file(fs::u8path(source), path_));
+  }
+  TemporaryVideoCopy(const TemporaryVideoCopy&) = delete;
+  TemporaryVideoCopy& operator=(const TemporaryVideoCopy&) = delete;
+  ~TemporaryVideoCopy() {
+    std::error_code error;
+    fs::remove(path_, error);
+  }
+
+  std::string path() const { return path_.generic_u8string(); }
+
+  void ZeroPayload(std::int64_t position, int size) {
+    REQUIRE(position >= 0);
+    REQUIRE(size > 0);
+    std::fstream file(path_, std::ios::in | std::ios::out | std::ios::binary);
+    REQUIRE(file.seekp(position));
+    const std::vector<char> zeros(static_cast<std::size_t>(size));
+    REQUIRE(file.write(zeros.data(), size));
+    file.close();
+    REQUIRE(file);
+  }
+
+ private:
+  fs::path path_;
+};
+
 TEST_CASE("OfflinePipeline consumes all tracks before resetting once",
           "[offline_pipeline][integration]") {
   const auto runtime = InitRuntime();
@@ -266,6 +303,91 @@ TEST_CASE("OfflinePipeline runs faster than the file media clock",
   CHECK(pipeline.state() == OfflinePipelineState::kEnded);
   CHECK(frames.load() > 0);
   CHECK(std::chrono::steady_clock::now() - started < 1500ms);
+}
+
+TEST_CASE("OfflinePipeline resumes at a valid key packet after video damage",
+          "[offline_pipeline][integration]") {
+  const auto runtime = InitRuntime();
+  const auto source = SamplePath();
+  auto expected_frames = NativeFrameTimes(source);
+  TemporaryVideoCopy corrupt(source);
+
+  AVFormatContext* raw = nullptr;
+  REQUIRE(avformat_open_input(&raw, source.c_str(), nullptr, nullptr) >= 0);
+  const std::unique_ptr<AVFormatContext, FormatCloser> input(raw);
+  REQUIRE(avformat_find_stream_info(input.get(), nullptr) >= 0);
+  const int video =
+      av_find_best_stream(input.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+  REQUIRE(video >= 0);
+
+  using PacketTime = std::array<std::int64_t, 3>;
+  std::vector<PacketTime> expected_packets;
+  std::int64_t damaged_pts = AV_NOPTS_VALUE;
+  std::int64_t recovery_pts = AV_NOPTS_VALUE;
+  bool saw_key = false;
+  ffmpeg::Packet packet;
+  int read_status;
+  while ((read_status = av_read_frame(input.get(), packet.get())) >= 0) {
+    bool skip = false;
+    if (packet->stream_index == video) {
+      const bool key = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+      if (saw_key && !key && damaged_pts == AV_NOPTS_VALUE) {
+        damaged_pts = packet->pts;
+        corrupt.ZeroPayload(packet->pos, packet->size);
+      }
+      if (damaged_pts != AV_NOPTS_VALUE && recovery_pts == AV_NOPTS_VALUE) {
+        if (key) {
+          recovery_pts = packet->pts;
+        } else {
+          skip = true;
+        }
+      }
+      saw_key = saw_key || key;
+    }
+    if (!skip)
+      expected_packets.push_back(
+          {packet->stream_index, packet->pts, packet->dts});
+    packet.Unref();
+  }
+  REQUIRE(read_status == AVERROR_EOF);
+  REQUIRE(damaged_pts != AV_NOPTS_VALUE);
+  REQUIRE(recovery_pts > damaged_pts);
+  auto& expected_video = expected_frames[0];
+  const auto removed = std::remove_if(
+      expected_video.begin(), expected_video.end(),
+      [&](auto pts) { return pts >= damaged_pts && pts < recovery_pts; });
+  REQUIRE(expected_video.end() - removed > 1);
+  expected_video.erase(removed, expected_video.end());
+
+  auto config = Config();
+  config.video_replay_cache_bytes = 1024 * 1024;
+  std::vector<PacketTime> actual_packets;
+  FrameTimes actual_frames;
+  std::vector<std::int64_t> replay_times;
+  OfflinePipeline pipeline(config);
+  pipeline.SetOnInputPacket([&](const ffmpeg::Packet& accepted) {
+    actual_packets.push_back(
+        {accepted->stream_index, accepted->pts, accepted->dts});
+  });
+  pipeline.media_filter().SetOnVideo([&](const ffmpeg::Frame& frame) {
+    actual_frames[0].push_back(frame->pts);
+    const auto replay = pipeline.ReplayVideoFrame(
+        frame.source_generation().value(), frame.source_frame_index().value());
+    replay_times.push_back(replay->pts);
+    return InvalidFrame();
+  });
+  pipeline.media_filter().SetOnAudio([&](const ffmpeg::Frame& frame) {
+    actual_frames[1].push_back(frame->pts);
+    return InvalidFrame();
+  });
+  REQUIRE(pipeline.Start(corrupt.path()));
+  REQUIRE(WaitEnded(pipeline));
+  pipeline.Stop();
+  REQUIRE(pipeline.state() == OfflinePipelineState::kEnded);
+  CHECK_FALSE(pipeline.error());
+  CHECK(actual_packets == expected_packets);
+  CHECK(actual_frames == expected_frames);
+  CHECK(replay_times == expected_video);
 }
 
 TEST_CASE("OfflinePipeline cancellation waits for the active business callback",
