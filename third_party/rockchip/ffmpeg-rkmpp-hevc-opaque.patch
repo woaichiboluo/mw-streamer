@@ -1,0 +1,124 @@
+--- a/libavcodec/rkmppdec.h
++++ b/libavcodec/rkmppdec.h
+@@ -55,6 +55,15 @@
+
+     AVBufferRef   *hwdevice;
+     AVBufferRef   *hwframe;
++
++    /* Bound retained references even if MPP silently discards corrupt input.
++     * A full id check prevents stale slot reuse across a dropped picture. */
++    int64_t        packet_id;
++    struct {
++        int64_t      id;
++        AVBufferRef *ref;
++        void        *opaque;
++    } sources[64];
+
+     int64_t        last_pts;
+     AVPacket       last_pkt;
+--- a/libavcodec/rkmppdec.c
++++ b/libavcodec/rkmppdec.c
+@@ -142,10 +142,21 @@
+     }
+ }
+
++static void rkmpp_clear_sources(RKMPPDecContext *r)
++{
++    for (unsigned i = 0; i < FF_ARRAY_ELEMS(r->sources); i++) {
++        av_buffer_unref(&r->sources[i].ref);
++        r->sources[i].opaque = NULL;
++        r->sources[i].id = 0;
++    }
++}
++
+ static av_cold int rkmpp_decode_close(AVCodecContext *avctx)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+
++    rkmpp_clear_sources(r);
++    av_packet_unref(&r->last_pkt);
+     r->last_pts = AV_NOPTS_VALUE;
+     r->eof = 0;
+     r->draining = 0;
+@@ -675,6 +686,22 @@
+     if ((ret = ff_decode_frame_props(avctx, frame)) < 0)
+         return ret;
+
++    if (avctx->codec_id == AV_CODEC_ID_HEVC &&
++        (avctx->flags & AV_CODEC_FLAG_COPY_OPAQUE) && mpp_frame_has_meta(mpp_frame)) {
++        RK_S64 id = 0;
++        if (mpp_meta_get_s64(mpp_frame_get_meta(mpp_frame), KEY_DEC_PACKET_ID, &id) == MPP_OK && id > 0) {
++            unsigned slot = id % FF_ARRAY_ELEMS(r->sources);
++            if (r->sources[slot].id == id) {
++                av_buffer_unref(&frame->opaque_ref);
++                frame->opaque_ref = r->sources[slot].ref;
++                frame->opaque = r->sources[slot].opaque;
++                r->sources[slot].ref = NULL;
++                r->sources[slot].opaque = NULL;
++                r->sources[slot].id = 0;
++            }
++        }
++    }
++
+     frame->width  = avctx->width;
+     frame->height = avctx->height;
+     frame->pts    = MPP_PTS_TO_PTS(mpp_frame_get_pts(mpp_frame), avctx->pkt_timebase);
+@@ -1059,6 +1086,7 @@
+     MppPacket mpp_pkt = NULL;
+     int64_t mpp_pkt_pts = PTS_TO_MPP_PTS(pkt->pts, avctx->pkt_timebase);
+     int64_t last_pts = r->last_pts;
++    RK_S64 id = 0;
+     int ret;
+
+     /* avoid sending new data after EOS */
+@@ -1136,6 +1164,15 @@
+         }
+         mpp_packet_set_pts(mpp_pkt, mpp_pkt_pts);
+
++        if (avctx->codec_id == AV_CODEC_ID_HEVC &&
++            (avctx->flags & AV_CODEC_FLAG_COPY_OPAQUE) &&
++            (pkt->opaque_ref || pkt->opaque)) {
++            id = r->packet_id + 1;
++            if (mpp_meta_set_s64(mpp_packet_get_meta(mpp_pkt), KEY_DEC_PACKET_ID, id) != MPP_OK) {
++                mpp_packet_deinit(&mpp_pkt);
++                return AVERROR_EXTERNAL;
++            }
++        }
+         ret = r->mapi->decode_put_packet(r->mctx, mpp_pkt);
+     }
+
+@@ -1145,6 +1182,17 @@
+             mpp_packet_deinit(&mpp_pkt);
+         return AVERROR(EAGAIN);
+     }
++    /* Commit only after MPP accepted the packet. EAGAIN keeps its reference. */
++    if (id) {
++        unsigned slot = id % FF_ARRAY_ELEMS(r->sources);
++        r->packet_id = id;
++        av_buffer_unref(&r->sources[slot].ref);
++        r->sources[slot].id = id;
++        r->sources[slot].ref = pkt->opaque_ref;
++        r->sources[slot].opaque = pkt->opaque;
++        pkt->opaque_ref = NULL;
++    }
++
+     /* update the last pts */
+     r->last_pts = pkt->pts == AV_NOPTS_VALUE ? last_pts : pkt->pts;
+
+@@ -1213,6 +1261,8 @@
+     if (r->draining &&
+         ret == AVERROR(EAGAIN))
+         ret = AVERROR_EOF;
++    if (ret == AVERROR_EOF)
++        rkmpp_clear_sources(r);
+     return ret;
+ }
+
+@@ -1229,6 +1279,7 @@
+         r->info_change = 0;
+         r->got_frame = 0;
+
++        rkmpp_clear_sources(r);
+         av_packet_unref(&r->last_pkt);
+     } else
+         av_log(avctx, AV_LOG_ERROR, "Failed to reset MPP context: %d\n", ret);

@@ -1,0 +1,64 @@
+--- a/inc/mpp_meta.h
++++ b/inc/mpp_meta.h
+@@ -33,6 +33,7 @@
+  */
+ typedef enum MppMetaKey_e {
+     /* data flow key */
++    KEY_DEC_PACKET_ID           = FOURCC_META('d', 'p', 'i', 'd'),
+     KEY_INPUT_FRAME             = FOURCC_META('i', 'f', 'r', 'm'),
+     KEY_INPUT_PACKET            = FOURCC_META('i', 'p', 'k', 't'),
+     KEY_OUTPUT_FRAME            = FOURCC_META('o', 'f', 'r', 'm'),
+--- a/mpp/base/mpp_meta.c
++++ b/mpp/base/mpp_meta.c
+@@ -151,6 +151,7 @@
+     ENTRY(KEY_ENC_FRAME_QP,         TYPE_VAL_32) \
+     ENTRY(KEY_ENC_BASE_LAYER_PID,   TYPE_VAL_32) \
+     \
++    ENTRY(KEY_DEC_PACKET_ID,        TYPE_VAL_64) \
+     ENTRY(KEY_DEC_TBN_EN,           TYPE_VAL_32) \
+     ENTRY(KEY_DEC_TBN_Y_OFFSET,     TYPE_VAL_32) \
+     ENTRY(KEY_DEC_TBN_UV_OFFSET,    TYPE_VAL_32)
+--- a/mpp/codec/dec/h265/h265d_parser.h
++++ b/mpp/codec/dec/h265/h265d_parser.h
+@@ -642,6 +642,7 @@
+
+     RK_S64 pts;
+     RK_S64 dts;
++    RK_S64 packet_id;
+     RK_U8  has_get_eos;
+     RK_U8  miss_ref_flag;
+     RK_U8  pre_pps_id;
+--- a/mpp/codec/dec/h265/h265d_refs.c
++++ b/mpp/codec/dec/h265/h265d_refs.c
+@@ -126,6 +126,8 @@
+         else
+             mpp_frame_set_thumbnail_en(frame->frame, 0);
+
++        /* The previous picture's metadata may still be held by the consumer. */
++        mpp_frame_set_meta(frame->frame, NULL);
+         mpp_frame_set_errinfo(frame->frame, 0);
+         mpp_frame_set_discard(frame->frame, 0);
+         mpp_frame_set_pts(frame->frame, s->pts);
+--- a/mpp/codec/dec/h265/h265d_parser.c
++++ b/mpp/codec/dec/h265/h265d_parser.c
+@@ -1328,6 +1328,8 @@
+         }
+     }
+
++    if (s->packet_id)
++        mpp_meta_set_s64(mpp_frame_get_meta(s->ref->frame), KEY_DEC_PACKET_ID, s->packet_id);
+     mpp_buf_slot_set_prop(s->slots, s->ref->slot_index, SLOT_FRAME, s->ref->frame);
+
+     return 0;
+@@ -2006,7 +2008,11 @@
+     buf = (RK_U8 *)mpp_packet_get_pos(pkt);
+     pts = mpp_packet_get_pts(pkt);
+     dts = mpp_packet_get_dts(pkt);
++    /* Only complete access units have an unambiguous packet identity. */
++    s->packet_id = 0;
++    if (!sc && mpp_packet_has_meta(pkt))
++        mpp_meta_get_s64(mpp_packet_get_meta(pkt), KEY_DEC_PACKET_ID, &s->packet_id);
+     h265d_dbg(H265D_DBG_TIME, "prepare get pts %lld", pts);
+     length = (RK_S32)mpp_packet_get_length(pkt);
+
+     if (mpp_packet_get_flag(pkt) & MPP_PACKET_FLAG_EXTRA_DATA) {
