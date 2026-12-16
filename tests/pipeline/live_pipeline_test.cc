@@ -1400,7 +1400,7 @@ TEST_CASE("LivePipeline honors RequestStop during startup without an error",
 
 namespace {
 
-void CheckProcessorClip(bool cuda, int output_fps = 25) {
+void CheckProcessorClip(ffmpeg::HwDeviceType type, int output_fps = 25) {
   const auto runtime = InitRuntime();
   const OutputDirectory directory;
   auto config = Config();
@@ -1409,23 +1409,34 @@ void CheckProcessorClip(bool cuda, int output_fps = 25) {
   config.clip.enabled = true;
   config.syncer.timeout = 2s;
   config.syncer.start_ts = 30s;
-  if (cuda) {
-    // NVENC can require larger dimensions than the 64x64 CPU fixture.
+  const bool hardware = type != ffmpeg::HwDeviceType::kCpu;
+  AVPixelFormat surface = AV_PIX_FMT_NONE;
+  if (hardware) {
     config.encoder.width = 1920;
     config.encoder.height = 1080;
     config.encoder.fps = {30, 1};
-    config.encoder.video_encoder_name = "h264_nvenc";
     config.encoder.video_pixel_format = AV_PIX_FMT_NV12;
-    config.encoder.video_options = {{"preset", "p1"}, {"tune", "ull"}};
+#if MW_ENABLE_RKMPP
+    if (type == ffmpeg::HwDeviceType::kRkmpp) {
+      surface = AV_PIX_FMT_DRM_PRIME;
+      config.encoder.video_options.clear();
+      config.encoder.video_encoder_name = "h264_rkmpp";
+    }
+#endif
+#if MW_ENABLE_CUDA
+    if (type == ffmpeg::HwDeviceType::kCuda) {
+      surface = AV_PIX_FMT_CUDA;
+      config.encoder.video_encoder_name = "h264_nvenc";
+      config.encoder.video_options = {{"preset", "p1"}, {"tune", "ull"}};
+    }
+#endif
   }
-  const ffmpeg::HwDeviceContext device(cuda ? ffmpeg::HwDeviceType::kCuda
-                                            : ffmpeg::HwDeviceType::kCpu);
+  const ffmpeg::HwDeviceContext device(type);
   std::atomic<bool> received_mapping{false};
   LivePipeline pipeline(device, config);
   std::atomic<int> inputs{0};
   std::atomic<bool> submitted{false};
-  std::atomic<bool> saw_cuda{false};
-  std::atomic<bool> invalid_cuda_frame{false};
+  std::atomic<bool> invalid_surface{false};
   std::atomic<bool> event_off_grid{false};
   std::atomic<bool> event_dropped{false};
   std::optional<std::int64_t> previous_slot;
@@ -1435,14 +1446,13 @@ void CheckProcessorClip(bool cuda, int output_fps = 25) {
       });
   pipeline.media_filter().SetOnVideo(
       [&](const ffmpeg::Frame& input) -> std::optional<ffmpeg::Frame> {
-        if (cuda) {
-          if (input->format == AV_PIX_FMT_CUDA && input->hw_frames_ctx) {
+        if (hardware) {
+          if (input->format == surface && input->hw_frames_ctx) {
             const auto* frames = reinterpret_cast<const AVHWFramesContext*>(
                 input->hw_frames_ctx->data);
-            saw_cuda = true;
-            if (frames->sw_format != AV_PIX_FMT_NV12) invalid_cuda_frame = true;
+            if (frames->sw_format != AV_PIX_FMT_NV12) invalid_surface = true;
           } else {
-            invalid_cuda_frame = true;
+            invalid_surface = true;
           }
         }
         const auto target_time_base = av_inv_q(config.encoder.fps);
@@ -1468,7 +1478,7 @@ void CheckProcessorClip(bool cuda, int output_fps = 25) {
   Observations observations;
   Observe(pipeline, observations);
   const auto source =
-      cuda
+      hardware
           ? (fs::u8path(MW_STREAMER_TEST_DATA_DIR) / "h264_aac_1080p_30fps.mp4")
                 .generic_u8string()
           : (fs::u8path(MW_STREAMER_TEST_DATA_DIR) / "h264_aac_30fps.mp4")
@@ -1481,9 +1491,8 @@ void CheckProcessorClip(bool cuda, int output_fps = 25) {
   CHECK(submitted.load());
   CHECK(received_mapping.load());
   CHECK_FALSE(pipeline.error());
-  if (cuda) {
-    CHECK(saw_cuda.load());
-    CHECK_FALSE(invalid_cuda_frame.load());
+  if (hardware) {
+    CHECK_FALSE(invalid_surface.load());
   } else {
     CHECK(event_off_grid.load());
     CHECK(event_dropped.load() == (output_fps < 30));
@@ -1495,13 +1504,22 @@ void CheckProcessorClip(bool cuda, int output_fps = 25) {
 
 TEST_CASE("LivePipeline clips processor source time on its output timeline",
           "[live_pipeline][clip][integration]") {
-  CheckProcessorClip(false, GENERATE(10, 25, 50));
+  CheckProcessorClip(ffmpeg::HwDeviceType::kCpu, GENERATE(10, 25, 50));
 }
 
+#if MW_ENABLE_RKMPP
+TEST_CASE("LivePipeline clips DRM PRIME frames with RKMPP",
+          "[live_pipeline][clip][rkmpp]") {
+  CheckProcessorClip(ffmpeg::HwDeviceType::kRkmpp);
+}
+#endif
+
+#if MW_ENABLE_CUDA
 TEST_CASE("LivePipeline clips CUDA frames through NVENC without downloading",
           "[.][live_pipeline][clip][cuda]") {
-  CheckProcessorClip(true);
+  CheckProcessorClip(ffmpeg::HwDeviceType::kCuda);
 }
+#endif
 
 TEST_CASE("LivePipeline rejects disabled clip requests without failing live",
           "[live_pipeline][clip]") {

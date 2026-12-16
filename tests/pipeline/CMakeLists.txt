@@ -47,3 +47,14 @@ add_test(NAME mw_clip_output_tests COMMAND mw_clip_output_tests)
 set_tests_properties(mw_clip_output_tests PROPERTIES
     TIMEOUT 30 LABELS "clip;integration")
 mw_copy_test_runtime_dlls(mw_clip_output_tests)
+
+if(MW_ENABLE_RKMPP)
+    add_executable(mw_rkmpp_tests rkmpp_test.cc rkmpp_source_packet_test.cc)
+    target_compile_definitions(mw_rkmpp_tests PRIVATE
+        MW_STREAMER_TEST_DATA_DIR="${MW_STREAMER_TEST_DATA_DIR}")
+    target_link_libraries(mw_rkmpp_tests PRIVATE
+        Catch2::Catch2WithMain mw::streamer)
+    add_test(NAME mw_rkmpp_tests COMMAND mw_rkmpp_tests)
+    set_tests_properties(mw_rkmpp_tests PROPERTIES
+        TIMEOUT 90 LABELS "pipeline;integration;rkmpp")
+endif()

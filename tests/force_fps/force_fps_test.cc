@@ -389,6 +389,7 @@ TEST_CASE("ForceFps rejects invalid configuration and malformed inputs",
   Check(fps.TryReadFrame(), 0, 1);
 }
 
+#if MW_ENABLE_CUDA
 TEST_CASE(
     "ForceFps repeats CUDA surfaces without downloading or copying pixels",
     "[.][force-fps][cuda]") {
@@ -426,5 +427,6 @@ TEST_CASE(
   REQUIRE((*input.frame)->pts == 1000);
   REQUIRE((*next.frame)->pts == 1120);
 }
+#endif
 
 }  // namespace

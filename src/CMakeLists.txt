@@ -95,12 +95,10 @@ target_include_directories(mw_streamer PUBLIC
     PRIVATE "${PROJECT_SOURCE_DIR}/src"
 )
 target_compile_features(mw_streamer PUBLIC cxx_std_17)
-target_include_directories(mw_streamer SYSTEM PRIVATE
-    "${PROJECT_SOURCE_DIR}/third_party/nv-codec-headers/include")
 target_link_libraries(mw_streamer
     PUBLIC mw::log FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil FFmpeg::avfilter
     PRIVATE fmt::fmt Threads::Threads FFmpeg::avdevice FFmpeg::swresample
-        ZLMediaKit::MediaKit ZLMediaKit::ext-codec ${CMAKE_DL_LIBS}
+        ZLMediaKit::MediaKit ZLMediaKit::ext-codec
 )
 if(WIN32)
     target_link_libraries(mw_streamer PRIVATE winmm)
@@ -113,16 +111,22 @@ if(BUILD_TESTS AND BUILD_SHARED)
     target_include_directories(mw_streamer_test_static PUBLIC
         "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
         PRIVATE "${PROJECT_SOURCE_DIR}/src")
-    target_include_directories(mw_streamer_test_static SYSTEM PRIVATE
-        "${PROJECT_SOURCE_DIR}/third_party/nv-codec-headers/include")
     target_link_libraries(mw_streamer_test_static PUBLIC
         mw::log FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil FFmpeg::avfilter
         PRIVATE fmt::fmt Threads::Threads FFmpeg::avdevice FFmpeg::swresample
-            ZLMediaKit::MediaKit ZLMediaKit::ext-codec ${CMAKE_DL_LIBS})
+            ZLMediaKit::MediaKit ZLMediaKit::ext-codec)
     if(WIN32)
         target_link_libraries(mw_streamer_test_static PRIVATE winmm)
     endif()
 endif()
+
+foreach(target IN ITEMS mw_streamer mw_streamer_test_static)
+    if(MW_ENABLE_CUDA AND TARGET ${target})
+        target_include_directories(${target} SYSTEM PRIVATE
+            "${PROJECT_SOURCE_DIR}/third_party/nv-codec-headers/include")
+        target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+endforeach()
 
 if(BUILD_FRAME_CONVTER)
     if(NOT CUDAToolkit_ROOT AND CUDA_TOOLKIT_ROOT_DIR)

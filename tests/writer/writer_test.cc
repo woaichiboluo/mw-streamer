@@ -541,6 +541,7 @@ struct BufferUnref {
   void operator()(AVBufferRef* buffer) const { av_buffer_unref(&buffer); }
 };
 
+#if MW_ENABLE_CUDA
 TEST_CASE("Writer 复用 CUDA 设备编码硬件帧并保留来源属性",
           "[writer][cuda][timing][drain]") {
   const auto runtime = InitRuntime();
@@ -592,5 +593,6 @@ TEST_CASE("Writer 复用 CUDA 设备编码硬件帧并保留来源属性",
     CHECK(std::abs(decoded.video_times[index] -
                    static_cast<double>(index) / 25.0) < 0.0001);
 }
+#endif
 
 }  // namespace

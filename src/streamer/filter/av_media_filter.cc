@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
+#if MW_ENABLE_CUDA
 #if defined(_WIN32)
 #include <Windows.h>
 #else
@@ -22,6 +23,7 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_cuda.h>
 }
+#endif
 
 #include "mw/log.h"
 #include "mw/streamer/ffmpeg/hw_device_context.h"
@@ -30,6 +32,7 @@ extern "C" {
 namespace mw::streamer {
 namespace {
 
+#if MW_ENABLE_CUDA
 // Load lazily: CPU and audio callbacks must work without an NVIDIA driver.
 class CudaDriver final {
  public:
@@ -88,6 +91,12 @@ class CudaDriver final {
 CUcontext DeviceContext(const AVBufferRef* device) {
   if (!device) return nullptr;
   const auto* native = reinterpret_cast<const AVHWDeviceContext*>(device->data);
+#if MW_ENABLE_RKMPP
+  if (native && native->type != AV_HWDEVICE_TYPE_NONE &&
+      native->type == av_hwdevice_find_type_by_name("rkmpp")) {
+    return nullptr;
+  }
+#endif
   if (!native || native->type != AV_HWDEVICE_TYPE_CUDA || !native->hwctx) {
     throw std::invalid_argument("滤镜需要 CPU 或 CUDA 设备上下文");
   }
@@ -118,9 +127,10 @@ AVBufferRef* VideoDevice(const AVFrame& frame, bool video) {
 class VideoContextScope final {
  public:
   explicit VideoContextScope(const AVBufferRef* device) {
-    if (!device) return;
+    const auto context = DeviceContext(device);
+    if (!context) return;
     static const CudaDriver driver;
-    if (driver.push(DeviceContext(device)) != CUDA_SUCCESS) {
+    if (driver.push(context) != CUDA_SUCCESS) {
       throw std::runtime_error("无法绑定滤镜 CUDA 上下文");
     }
     driver_ = &driver;
@@ -150,6 +160,14 @@ class VideoContextScope final {
 
   const CudaDriver* driver_ = nullptr;
 };
+#else
+// CPU and DRM PRIME callbacks need no thread-local device binding.
+class VideoContextScope final {
+ public:
+  explicit VideoContextScope(const AVBufferRef*) {}
+  void Finish() {}
+};
+#endif
 
 void LogFailure(const void* instance, const char* operation,
                 std::exception_ptr error, int stream_index = -1) noexcept {
@@ -171,7 +189,17 @@ void LogFailure(const void* instance, const char* operation,
 class AvMediaFilter::Impl final {
  public:
   explicit Impl(const ffmpeg::HwDeviceContext& device) : device_(device.Ref()) {
+#if MW_ENABLE_CUDA
     DeviceContext(device_.get());
+#else
+    if (device_.get()) {
+      const auto* native =
+          reinterpret_cast<const AVHWDeviceContext*>(device_.get()->data);
+      if (!native || native->type == AV_HWDEVICE_TYPE_CUDA) {
+        throw std::invalid_argument("滤镜设备无效或未启用 CUDA 支持");
+      }
+    }
+#endif
   }
 
   ~Impl() {
@@ -310,11 +338,18 @@ class AvMediaFilter::Impl final {
     const auto started = latency.Begin();
     std::optional<std::int64_t> elapsed;
     try {
+#if MW_ENABLE_CUDA
       auto* device = VideoDevice(*source, video);
       if (device && DeviceContext(device) != DeviceContext(device_.get())) {
         throw std::invalid_argument("CUDA 滤镜帧与构造设备的上下文不一致");
       }
       VideoContextScope context(device);
+#else
+      if (video && source->format == AV_PIX_FMT_CUDA) {
+        throw std::invalid_argument("滤镜未启用 CUDA 支持");
+      }
+      VideoContextScope context(nullptr);
+#endif
       auto output = callback(*input.frame);
       context.Finish();
       if (latency.enabled()) {

@@ -11,7 +11,7 @@ extern "C" {
 
 namespace mw::streamer::ffmpeg {
 
-enum class HwDeviceType { kCpu, kCuda };
+enum class HwDeviceType { kCpu, kCuda, kRkmpp };
 
 // Owns one FFmpeg reference to a hardware device. Copies share the device and
 // its native context (for example, CUDA's CUcontext); they do not recreate it.

@@ -252,6 +252,7 @@ class SourceFeeder {
   std::thread worker_;
 };
 
+#if MW_ENABLE_CUDA
 FrameRecord Download(const ffmpeg::Frame& frame) {
   ffmpeg::Frame downloaded;
   REQUIRE(av_hwframe_transfer_data(downloaded.get(), frame.get(), 0) >= 0);
@@ -259,6 +260,7 @@ FrameRecord Download(const ffmpeg::Frame& frame) {
            downloaded->format == AV_PIX_FMT_P010LE));
   return Record(*downloaded.get(), frame->pts);
 }
+#endif
 
 TEST_CASE(
     "AvDecoder CPU device and explicit software names preserve decoded content",
@@ -315,14 +317,17 @@ TEST_CASE(
     config.decoder_name = std::string("h264\0suffix", 11);
     CHECK_THROWS_AS(AvDecoder(source.stream, config), std::invalid_argument);
   }
+#if MW_ENABLE_CUDA
   SECTION("hardware decoder requires an external device") {
     config.decoder_name = "h264_cuvid";
     ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
     CHECK_THROWS(AvDecoder(source.stream, config));
     CHECK_THROWS(AvDecoder(source.stream, cpu, config));
   }
+#endif
 }
 
+#if MW_ENABLE_CUDA
 TEST_CASE(
     "AvDecoder CUDA native and cuvid workers share one device across "
     "ordered resets",
@@ -545,5 +550,6 @@ TEST_CASE(
   CHECK_THROWS_AS(ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCuda, "99999"),
                   ffmpeg::FfmpegException);
 }
+#endif
 
 }  // namespace

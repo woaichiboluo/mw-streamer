@@ -25,6 +25,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/samplefmt.h>
 }
 
@@ -282,6 +283,30 @@ std::vector<ffmpeg::Frame> Decode(const ffmpeg::StreamInfo& stream,
   return frames;
 }
 
+// Newer AAC encoders signal the padding to discard on the final packet.
+// Older builds decode the entire final 1024-sample block.
+void CheckAacSamples(const std::vector<ffmpeg::Packet>& packets,
+                     const std::vector<ffmpeg::Frame>& frames, int submitted) {
+  const auto last =
+      std::find_if(packets.rbegin(), packets.rend(),
+                   [](const auto& p) { return p->stream_index == 1; });
+  REQUIRE(last != packets.rend());
+  std::size_t size = 0;
+  const auto* skip =
+      av_packet_get_side_data(last->get(), AV_PKT_DATA_SKIP_SAMPLES, &size);
+  const int padded = (submitted + 1023) / 1024 * 1024;
+  int expected = padded;
+  if (skip) {
+    REQUIRE(size >= 10);
+    CHECK(AV_RL32(skip + 4) == static_cast<std::uint32_t>(padded - submitted));
+    expected = submitted;
+  }
+  int decoded = 0;
+  for (const auto& frame : frames) decoded += frame->nb_samples;
+  CHECK(decoded == expected);
+}
+
+#if MW_ENABLE_CUDA
 struct FreeBuffer {
   void operator()(AVBufferRef* reference) const { av_buffer_unref(&reference); }
 };
@@ -328,6 +353,7 @@ ffmpeg::Frame GpuFrame(ffmpeg::HwDeviceContext& device,
   result->duration = 3000;
   return result;
 }
+#endif
 
 TEST_CASE("AvEncoder 同步初始化按配置提供单轨或双轨描述",
           "[av-encoder][configuration]") {
@@ -799,12 +825,7 @@ TEST_CASE("AvEncoder 多个音频小块重新分块后保留双轨相对起点",
   // The native AAC decoder discards its 1024-sample priming packet.
   REQUIRE(decoded_audio.size() == 3);
   CHECK(decoded_audio.front()->pts == 108000);
-  int decoded_samples = 0;
-  for (const auto& frame : decoded_audio) {
-    decoded_samples += frame->nb_samples;
-  }
-  // AAC decoding pads the final 960 samples to its 1024-sample output block.
-  CHECK(decoded_samples == 3072);
+  CheckAacSamples(audio, decoded_audio, submitted_samples);
   CHECK(Decode(streams[0], video).size() == std::size(chunks));
 }
 
@@ -1077,9 +1098,7 @@ TEST_CASE("AvEncoder 每轨队列独立拒绝满队列且另一轨继续编码",
   const auto streams = encoder.streams();
   CHECK(Decode(streams[0], capture.packets).size() == (block_audio ? 2 : 4));
   const auto audio_frames = Decode(streams[1], capture.packets);
-  int decoded_samples = 0;
-  for (const auto& frame : audio_frames) decoded_samples += frame->nb_samples;
-  CHECK(decoded_samples == (block_audio ? 12288 : 6144));
+  CheckAacSamples(capture.packets, audio_frames, (block_audio ? 4 : 2) * 3008);
   for (const auto& stream : streams) {
     std::optional<std::int64_t> last_pts;
     std::optional<std::int64_t> last_dts;
@@ -1261,9 +1280,7 @@ TEST_CASE("AvEncoder Stop 排空两轨各自队列和音频短尾并支持重新
   auto streams = encoder.streams();
   CHECK(Decode(streams[0], capture.packets).size() == 4);
   const auto audio_frames = Decode(streams[1], capture.packets);
-  int decoded_samples = 0;
-  for (const auto& frame : audio_frames) decoded_samples += frame->nb_samples;
-  CHECK(decoded_samples == 12288);
+  CheckAacSamples(capture.packets, audio_frames, 4 * 3008);
   REQUIRE_FALSE(capture.packets.empty());
   for (auto it = capture.packets.rbegin(); it != capture.packets.rend(); ++it) {
     if ((*it)->stream_index != 1) continue;
@@ -1329,9 +1346,11 @@ TEST_CASE("AvEncoder 同步初始化失败可恢复且不尝试其他编码器",
   SECTION("视频帧率零分母") { invalid.fps = {30, 0}; }
   SECTION("视频帧率为负数") { invalid.fps = {-30, 1}; }
   SECTION("私有选项不能覆盖正式码率字段") { invalid.video_options["b"] = "1M"; }
+#if MW_ENABLE_CUDA
   SECTION("CPU 设备不能满足指定的硬件编码器") {
     invalid.video_encoder_name = "h264_nvenc";
   }
+#endif
   SECTION("拼错的私有选项") {
     invalid.video_options["preset_typo"] = "ultrafast";
   }
@@ -1379,6 +1398,7 @@ TEST_CASE("AvEncoder 编码和 packet 回调异常通过 exception_ptr 上报一
   CHECK(capture.error_count == 1);
 }
 
+#if MW_ENABLE_CUDA
 TEST_CASE("AvEncoder 共享 CUDA 设备支持 CPU 上传与 GPU 帧直接编码",
           "[av-encoder][gpu]") {
   if (!avcodec_find_encoder_by_name("h264_nvenc")) {
@@ -1542,5 +1562,6 @@ TEST_CASE("AvEncoder 外部 GPU 设备不改变显式软件编码器选择",
   CHECK_FALSE(encoder.error());
   CHECK(Decode(streams[0], capture.packets).size() == 1);
 }
+#endif
 
 }  // namespace

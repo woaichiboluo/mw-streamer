@@ -121,15 +121,13 @@ namespace {
 
 bool ReservedOption(std::string_view key) {
   constexpr std::string_view reserved[] = {
-      "b",           "bit_rate",     "g",
-      "gop_size",    "bf",           "max_b_frames",
-      "maxrate",     "rc_max_rate",  "minrate",
-      "rc_min_rate", "bufsize",      "rc_buffer_size",
-      "rc",          "cbr",          "framerate",
-      "r",           "time_base",    "video_size",
-      "s",           "width",        "height",
-      "pix_fmt",     "pixel_format", "sample_fmt",
-      "sample_rate", "ar",           "channel_layout",
+      "b",          "bit_rate",     "g",          "gop_size",
+      "bf",         "max_b_frames", "maxrate",    "rc_max_rate",
+      "minrate",    "rc_min_rate",  "bufsize",    "rc_buffer_size",
+      "rc",         "rc_mode",      "cbr",        "framerate",
+      "r",          "time_base",    "video_size", "s",
+      "width",      "height",       "pix_fmt",    "pixel_format",
+      "sample_fmt", "sample_rate",  "ar",         "channel_layout",
       "ac"};
   return std::find(std::begin(reserved), std::end(reserved), key) !=
          std::end(reserved);
@@ -145,9 +143,11 @@ void CopyOptions(const std::map<std::string, std::string>& source,
   }
 }
 
+#if MW_ENABLE_CUDA
 bool IsNvenc(std::string_view name) {
   return name.size() >= 6 && name.substr(name.size() - 6) == "_nvenc";
 }
+#endif
 
 void ConfigureRateControl(const AvEncoderConfig& config,
                           ffmpeg::AvDictionary& options) {
@@ -173,9 +173,19 @@ void ConfigureRateControl(const AvEncoderConfig& config,
     }
     options.Set("bufsize", std::to_string(maximum * 2));
   }
+#if MW_ENABLE_RKMPP
+  if (name == "h264_rkmpp" || name == "hevc_rkmpp") {
+    options.Set("rc_mode", cbr ? "CBR" : "VBR");
+    return;
+  }
+#endif
+#if MW_ENABLE_CUDA
   if (IsNvenc(name)) {
     options.Set("rc", cbr ? "cbr" : "vbr");
-  } else if (cbr && name == "libx264") {
+    return;
+  }
+#endif
+  if (cbr && name == "libx264") {
     options.Set("nal-hrd", "cbr");
   } else if (cbr && name == "libx265") {
     std::string parameters;
@@ -354,8 +364,10 @@ void OpenCodec(AVCodecContext& context, ffmpeg::AvDictionary& options,
   context.flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
   if (context.codec->capabilities & AV_CODEC_CAP_SLICE_THREADS)
     context.thread_type = FF_THREAD_SLICE;
+#if MW_ENABLE_CUDA
   if (IsNvenc(context.codec->name) && !options.Get("preset"))
     options.Set("preset", "p2");
+#endif
   ffmpeg::FfmpegException::throwIfError(
       avcodec_open2(&context, context.codec, options.address()),
       "avcodec_open2");

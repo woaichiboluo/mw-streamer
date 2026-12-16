@@ -5,6 +5,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -20,6 +21,25 @@
 namespace mw::streamer {
 namespace {
 
+AVPixelFormat DeviceFormat(const AVBufferRef* device) noexcept {
+#if MW_ENABLE_CUDA || MW_ENABLE_RKMPP
+  const auto type =
+      reinterpret_cast<const AVHWDeviceContext*>(device->data)->type;
+#else
+  (void)device;
+#endif
+#if MW_ENABLE_CUDA
+  if (type == AV_HWDEVICE_TYPE_CUDA) return AV_PIX_FMT_CUDA;
+#endif
+#if MW_ENABLE_RKMPP
+  static const auto rkmpp = av_hwdevice_find_type_by_name("rkmpp");
+  if (type != AV_HWDEVICE_TYPE_NONE && type == rkmpp) {
+    return AV_PIX_FMT_DRM_PRIME;
+  }
+#endif
+  return AV_PIX_FMT_NONE;
+}
+
 const AVCodec* FindDecoder(const ffmpeg::StreamInfo& stream,
                            const AvDecoderConfig& config,
                            const ffmpeg::HwDeviceContext* device) {
@@ -32,6 +52,13 @@ const AVCodec* FindDecoder(const ffmpeg::StreamInfo& stream,
   const AVCodec* codec = nullptr;
   if (!config.decoder_name.empty()) {
     codec = avcodec_find_decoder_by_name(config.decoder_name.c_str());
+#if MW_ENABLE_RKMPP
+  } else if (parameters->codec_type == AVMEDIA_TYPE_VIDEO && device &&
+             device->get() &&
+             DeviceFormat(device->get()) == AV_PIX_FMT_DRM_PRIME) {
+    const std::string name = std::string(avcodec_get_name(id)) + "_rkmpp";
+    codec = avcodec_find_decoder_by_name(name.c_str());
+#endif
   } else {
     // Prefer libvpx for software WebM alpha. With a GPU device, select the
     // native decoder's hardware path.
@@ -51,18 +78,21 @@ const AVCodec* FindDecoder(const ffmpeg::StreamInfo& stream,
   if (codec->id != id || codec->type != parameters->codec_type) {
     throw std::invalid_argument("AvDecoder 指定解码器与轨道编码不匹配");
   }
+#if MW_ENABLE_CUDA
   if (config.retain_source_packet && codec->wrapper_name &&
       std::string_view(codec->wrapper_name) == "cuvid") {
     throw std::invalid_argument(
         "CUVID 解码器无法关联来源包，请使用 FFmpeg 原生解码器");
   }
+#endif
   return codec;
 }
 
-AVPixelFormat HardwareFormat(AVCodecContext*,
+AVPixelFormat HardwareFormat(AVCodecContext* context,
                              const AVPixelFormat* formats) noexcept {
+  const auto expected = DeviceFormat(context->hw_device_ctx);
   for (const auto* format = formats; *format != AV_PIX_FMT_NONE; ++format) {
-    if (*format == AV_PIX_FMT_CUDA) return *format;
+    if (*format == expected) return *format;
   }
   return AV_PIX_FMT_NONE;
 }
@@ -84,16 +114,17 @@ void ConfigureDevice(AVCodecContext& context,
                      const ffmpeg::HwDeviceContext& device) {
   const auto* native =
       reinterpret_cast<const AVHWDeviceContext*>(device.get()->data);
-  if (native->type != AV_HWDEVICE_TYPE_CUDA) {
-    throw std::invalid_argument("AvDecoder 硬解只支持 CUDA 设备");
+  const auto format = DeviceFormat(device.get());
+  if (format == AV_PIX_FMT_NONE) {
+    throw std::invalid_argument("AvDecoder 不支持指定硬解设备");
   }
   for (int index = 0;; ++index) {
     const auto* supported = avcodec_get_hw_config(context.codec, index);
     if (!supported) {
-      throw std::invalid_argument("AvDecoder 指定解码器不支持 CUDA 设备");
+      throw std::invalid_argument("AvDecoder 指定解码器不支持当前硬件设备");
     }
-    if (supported->device_type == AV_HWDEVICE_TYPE_CUDA &&
-        supported->pix_fmt == AV_PIX_FMT_CUDA &&
+    if (supported->device_type == native->type &&
+        supported->pix_fmt == format &&
         (supported->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
       break;
     }
@@ -433,7 +464,8 @@ class AvDecoder::Impl final {
             // EAGAIN requests input; decode errors do not end the stream.
             if (received < 0) continue;
             if (context_.get()->hw_device_ctx &&
-                (frame->format != AV_PIX_FMT_CUDA || !frame->hw_frames_ctx)) {
+                (frame->format != DeviceFormat(context_.get()->hw_device_ctx) ||
+                 !frame->hw_frames_ctx)) {
               throw ffmpeg::FfmpegException(AVERROR_INVALIDDATA,
                                             "AvDecoder 硬解未交付硬件帧");
             }

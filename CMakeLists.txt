@@ -11,6 +11,8 @@ if(PROJECT_IS_TOP_LEVEL AND CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
 endif()
 
 option(BUILD_SHARED "Build first-party libraries as shared libraries" OFF)
+option(MW_ENABLE_CUDA "Enable the CUDA backend" OFF)
+option(MW_ENABLE_RKMPP "Enable the Rockchip MPP backend" OFF)
 option(BUILD_FRAME_CONVTER "Build the optional OpenCV frame conversion library" OFF)
 option(BUILD_TESTS "Build tests for refactored modules" ${PROJECT_IS_TOP_LEVEL})
 set(BUILD_SHARED_LIBS OFF)
@@ -66,6 +68,10 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:${MW_CXX_WARNING_OPTIONS}>")
 endif()
 
+add_compile_definitions(
+    MW_ENABLE_CUDA=$<BOOL:${MW_ENABLE_CUDA}>
+    MW_ENABLE_RKMPP=$<BOOL:${MW_ENABLE_RKMPP}>
+)
 add_subdirectory(src)
 include(cmake/Install.cmake)
 
@@ -74,6 +80,7 @@ if(BUILD_TESTS)
     set(MW_STREAMER_TEST_DATA_DIR "${PROJECT_SOURCE_DIR}/tests/data")
     add_subdirectory(tests/log)
     add_subdirectory(tests/init)
+    add_subdirectory(tests/ffmpeg)
     add_subdirectory(tests/av_input)
     add_subdirectory(tests/decoder)
     add_subdirectory(tests/media_source)

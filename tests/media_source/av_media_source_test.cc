@@ -754,9 +754,11 @@ TEST_CASE("AvMediaSource replays source video in frame order",
     config.proxy.loop = true;
     generations = 2;
   }
+#if MW_ENABLE_CUDA
   SECTION("CUDA shares the primary decoder's device") {
     type = ffmpeg::HwDeviceType::kCuda;
   }
+#endif
 
   std::optional<ffmpeg::HwDeviceContext> device;
   try {
@@ -1296,6 +1298,7 @@ TEST_CASE("AvMediaSource signaled consumers can read frames and request stop",
   CHECK(input.status().error == nullptr);
 }
 
+#if MW_ENABLE_CUDA
 TEST_CASE("AvMediaSource CUDA frames share and retain the supplied device",
           "[.][av-media-source][cuda]") {
   std::optional<ffmpeg::Frame> retained;
@@ -1347,5 +1350,6 @@ TEST_CASE("AvMediaSource CUDA frames share and retain the supplied device",
   REQUIRE(retained_record.has_value());
   CHECK((DownloadVideo(*retained) == *retained_record));
 }
+#endif
 
 }  // namespace

@@ -1010,6 +1010,7 @@ TEST_CASE(
   REQUIRE((*real.frame)->data[0] == input_data);
 }
 
+#if MW_ENABLE_CUDA
 TEST_CASE("Syncer retains CUDA surfaces without download for real and backup",
           "[.][syncer][cuda]") {
   ffmpeg::HwDeviceContext device(ffmpeg::HwDeviceType::kCuda);
@@ -1049,6 +1050,7 @@ TEST_CASE("Syncer retains CUDA surfaces without download for real and backup",
   REQUIRE((*filler.frame)->hw_frames_ctx->data == frames->data);
   REQUIRE((*real.frame)->data[0] == real_surface);
 }
+#endif
 
 }  // namespace
 

@@ -96,8 +96,17 @@ TEST_CASE("移动硬件设备转移引用而不重建或增加引用", "[ffmpeg]
 }
 
 TEST_CASE("硬件设备创建失败通过异常报告", "[ffmpeg][hw_device]") {
+#if MW_ENABLE_CUDA
   CHECK_THROWS_AS(ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCuda, "99999"),
                   ffmpeg::FfmpegException);
+#else
+  CHECK_THROWS_AS(ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCuda),
+                  std::invalid_argument);
+#endif
+#if !MW_ENABLE_RKMPP
+  CHECK_THROWS_AS(ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kRkmpp),
+                  std::invalid_argument);
+#endif
   CHECK_THROWS_AS(
       ffmpeg::HwDeviceContext(static_cast<ffmpeg::HwDeviceType>(-1)),
       std::invalid_argument);
@@ -125,6 +134,7 @@ TEST_CASE("CPU上下文无需硬件设备即可复制引用和移动", "[ffmpeg]
 }
 
 // Requires an NVIDIA GPU and driver. Run explicitly with the [cuda] filter.
+#if MW_ENABLE_CUDA
 TEST_CASE("CUDA设备引用共享同一个原生上下文", "[.][ffmpeg][cuda]") {
   auto retained = [] {
     // Use a non-null-terminated view to verify the wrapper copies the device
@@ -173,5 +183,6 @@ TEST_CASE("CUDA设备引用共享同一个原生上下文", "[.][ffmpeg][cuda]")
       reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
   CHECK(frame_context->device_ctx == native);
 }
+#endif
 
 }  // namespace

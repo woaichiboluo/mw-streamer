@@ -17,17 +17,23 @@
 #include <utility>
 #include <vector>
 
+#if MW_ENABLE_CUDA
 #if defined(_WIN32)
 #include <Windows.h>
 #else
 #include <dlfcn.h>
 #endif
+#endif
 
 extern "C" {
+#if MW_ENABLE_CUDA
 #include <ffnvcodec/dynlink_cuda.h>
+#endif
 #include <libavutil/channel_layout.h>
 #include <libavutil/hwcontext.h>
+#if MW_ENABLE_CUDA
 #include <libavutil/hwcontext_cuda.h>
+#endif
 #include <libavutil/pixfmt.h>
 #include <libavutil/samplefmt.h>
 }
@@ -42,6 +48,7 @@ using mw::streamer::AvDecoderReadStatus;
 using mw::streamer::AvMediaFilter;
 namespace ffmpeg = mw::streamer::ffmpeg;
 
+#if MW_ENABLE_CUDA
 class TestCudaDriver final {
  public:
   using SetCurrent = CUresult(CUDAAPI*)(CUcontext);
@@ -99,6 +106,7 @@ class TestCudaDriver final {
   void* library_ = nullptr;
 #endif
 };
+#endif
 
 template <typename Exception>
 void CheckException(const std::exception_ptr& error,
@@ -765,6 +773,7 @@ TEST_CASE("A failing callback leaves the concurrent callback able to finish",
   REQUIRE_NOTHROW(filter.ProcessAudio(Input(Audio())));
 }
 
+#if MW_ENABLE_CUDA
 TEST_CASE("CUDA business filters retain hardware surfaces and input timing",
           "[.][media_filter][cuda]") {
   ffmpeg::HwDeviceContext device(ffmpeg::HwDeviceType::kCuda);
@@ -1094,5 +1103,6 @@ TEST_CASE("CUDA lifecycle callbacks retain session context and restore callers",
   }
   REQUIRE(av_buffer_get_ref_count(device.get()) == 1);
 }
+#endif
 
 }  // namespace

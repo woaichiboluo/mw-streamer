@@ -15,7 +15,24 @@ AVHWDeviceType ToAvHwDeviceType(HwDeviceType type) {
     case HwDeviceType::kCpu:
       return AV_HWDEVICE_TYPE_NONE;
     case HwDeviceType::kCuda:
+#if MW_ENABLE_CUDA
       return AV_HWDEVICE_TYPE_CUDA;
+#else
+      throw std::invalid_argument("未启用 CUDA 支持");
+#endif
+    case HwDeviceType::kRkmpp: {
+#if MW_ENABLE_RKMPP
+      // The RKMPP device type is specific to FFmpeg builds with Rockchip
+      // support.
+      const auto rk = av_hwdevice_find_type_by_name("rkmpp");
+      if (rk == AV_HWDEVICE_TYPE_NONE) {
+        throw std::invalid_argument("当前 FFmpeg 不支持 RKMPP 设备");
+      }
+      return rk;
+#else
+      throw std::invalid_argument("未启用 RKMPP 支持");
+#endif
+    }
   }
   throw std::invalid_argument("不支持的硬件设备类型");
 }

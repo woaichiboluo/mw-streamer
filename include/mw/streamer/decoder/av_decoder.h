@@ -73,7 +73,7 @@ class MW_STREAMER_API AvDecoder final {
   explicit AvDecoder(const ffmpeg::StreamInfo& stream,
                      AvDecoderConfig config = {});
   // Shares the caller's device reference; never creates a hardware device.
-  // A CPU device uses software decoding. CUDA video stays on the GPU and
+  // Hardware video stays in CUDA or RKMPP (DRM PRIME) frames and
   // cannot fall back to software; audio uses CPU decoding. Use the same device
   // instance for all hardware decoders/encoders. Returned frames retain it.
   AvDecoder(const ffmpeg::StreamInfo& stream,
