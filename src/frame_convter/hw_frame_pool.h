@@ -1,5 +1,5 @@
-#ifndef MW_SRC_FRAME_CONVTER_CUDA_FRAME_POOL_H_
-#define MW_SRC_FRAME_CONVTER_CUDA_FRAME_POOL_H_
+#ifndef MW_SRC_FRAME_CONVTER_HW_FRAME_POOL_H_
+#define MW_SRC_FRAME_CONVTER_HW_FRAME_POOL_H_
 
 #include <memory>
 #include <mutex>
@@ -19,10 +19,12 @@ struct BufferUnref {
   void operator()(AVBufferRef* value) const { av_buffer_unref(&value); }
 };
 
-// Single-device cache; callers bind the device's CUDA context before Get.
+// Single-device cache. CUDA callers bind their device context before Get.
 // Replacing the cache preserves the contexts retained by outstanding frames.
 class FramePool final {
  public:
+  explicit FramePool(AVPixelFormat format) : hardware_format_(format) {}
+
   streamer::ffmpeg::Frame Get(AVBufferRef* device, AVPixelFormat format,
                               int width, int height) {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -35,17 +37,17 @@ class FramePool final {
           av_hwframe_ctx_alloc(device));
       if (!candidate) throw std::bad_alloc();
       auto* frames = reinterpret_cast<AVHWFramesContext*>(candidate->data);
-      frames->format = AV_PIX_FMT_CUDA;
+      frames->format = hardware_format_;
       frames->sw_format = format;
       frames->width = width;
       frames->height = height;
       streamer::ffmpeg::FfmpegException::throwIfError(
-          av_hwframe_ctx_init(candidate.get()), "初始化 CUDA 帧池");
+          av_hwframe_ctx_init(candidate.get()), "初始化硬件帧池");
       pool_ = std::move(candidate);
     }
     streamer::ffmpeg::Frame output;
     streamer::ffmpeg::FfmpegException::throwIfError(
-        av_hwframe_get_buffer(pool_.get(), output.get(), 0), "分配 CUDA 帧");
+        av_hwframe_get_buffer(pool_.get(), output.get(), 0), "分配硬件帧");
     return output;
   }
 
@@ -60,10 +62,11 @@ class FramePool final {
   }
 
  private:
+  const AVPixelFormat hardware_format_;
   std::mutex mutex_;
   std::unique_ptr<AVBufferRef, BufferUnref> pool_;
 };
 
 }  // namespace mw::frame_convter::internal
 
-#endif  // MW_SRC_FRAME_CONVTER_CUDA_FRAME_POOL_H_
+#endif  // MW_SRC_FRAME_CONVTER_HW_FRAME_POOL_H_

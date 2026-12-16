@@ -20,7 +20,7 @@ extern "C" {
 
 #include "cuda_pixels.h"
 #include "frame_convter/cuda_buffer_pool.h"
-#include "frame_convter/cuda_frame_pool.h"
+#include "frame_convter/hw_frame_pool.h"
 #include "mw/streamer/ffmpeg/error.h"
 
 namespace mw::frame_convter {
@@ -309,8 +309,8 @@ class OpencvCudaConvter::Impl {
   ffmpeg::HwDeviceContext device;
   CUcontext context;
   GpuMatBufferPool buffers;
-  FramePool uploads;
-  FramePool outputs;
+  FramePool uploads{AV_PIX_FMT_CUDA};
+  FramePool outputs{AV_PIX_FMT_CUDA};
 };
 
 OpencvCudaConvter::OpencvCudaConvter(const ffmpeg::HwDeviceContext& device,

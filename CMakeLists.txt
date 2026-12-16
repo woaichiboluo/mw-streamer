@@ -14,6 +14,8 @@ option(BUILD_SHARED "Build first-party libraries as shared libraries" OFF)
 option(MW_ENABLE_CUDA "Enable the CUDA backend" OFF)
 option(MW_ENABLE_RKMPP "Enable the Rockchip MPP backend" OFF)
 option(BUILD_FRAME_CONVTER "Build the optional OpenCV frame conversion library" OFF)
+option(MW_CONVTER_ENABLE_GPUMAT "Enable OpenCV GpuMat conversion" ${MW_ENABLE_CUDA})
+option(MW_CONVTER_ENABLE_UMAT "Enable OpenCV UMat conversion" ${MW_ENABLE_RKMPP})
 option(BUILD_TESTS "Build tests for refactored modules" ${PROJECT_IS_TOP_LEVEL})
 set(BUILD_SHARED_LIBS OFF)
 

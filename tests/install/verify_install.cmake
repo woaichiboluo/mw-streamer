@@ -16,10 +16,15 @@ mw_run("${CMAKE_COMMAND}" --install "${MW_BUILD_DIR}"
     --config "${MW_CONFIG}" --prefix "${prefix}")
 file(RENAME "${prefix}" "${relocated}")
 
-# The installed SDK must contain exactly the public header tree, never private
-# implementation headers from src/.
+# Check the public headers selected for this build.
 file(GLOB_RECURSE public_headers RELATIVE "${MW_TEST_SOURCE_DIR}/../../include/mw"
     "${MW_TEST_SOURCE_DIR}/../../include/mw/*.h")
+if(NOT MW_TEST_FRAME_CONVTER OR NOT MW_CONVTER_ENABLE_GPUMAT)
+    list(REMOVE_ITEM public_headers frame_convter/opencv_cuda_convter.h)
+endif()
+if(NOT MW_TEST_FRAME_CONVTER OR NOT MW_CONVTER_ENABLE_UMAT OR NOT MW_ENABLE_RKMPP)
+    list(REMOVE_ITEM public_headers frame_convter/opencv_rga_convter.h)
+endif()
 file(GLOB_RECURSE installed_headers RELATIVE "${relocated}/${MW_INSTALL_INCLUDEDIR}/mw"
     "${relocated}/${MW_INSTALL_INCLUDEDIR}/mw/*.h")
 if(NOT "${public_headers}" STREQUAL "${installed_headers}")

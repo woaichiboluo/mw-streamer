@@ -8,7 +8,7 @@
 
 namespace mw::frame_convter {
 
-// CPU pixel conversion only: no resizing, device transfers, tone mapping or
+// CPU pixel conversion only: no resizing, tone mapping or
 // changes to primaries/transfer functions. YUV conversions require native
 // AVFrame color_range. Unspecified colorspace uses BT709 for conversion;
 // properties are preserved. Unsupported matrices and missing ranges throw.
@@ -29,6 +29,16 @@ class MW_FRAME_CONVTER_API OpencvCpuConvter final {
   // are new.
   static streamer::ffmpeg::Frame ToFrame(
       const cv::Mat& image, const streamer::ffmpeg::Frame& reference);
+
+#if MW_CONVTER_ENABLE_UMAT
+  // UMat images use the same BGR CV_8UC3 layout. OpenCV manages any transfers
+  // when mapping UMat storage for CPU conversion. Results never alias inputs.
+  static cv::UMat ToUMat(const cv::Mat& image);
+  static cv::UMat ToUMat(const streamer::ffmpeg::Frame& frame);
+  static cv::Mat ToMat(const cv::UMat& image);
+  static streamer::ffmpeg::Frame ToFrame(
+      const cv::UMat& image, const streamer::ffmpeg::Frame& reference);
+#endif
 
   // Converts directly between supported CPU formats without an RGB8
   // intermediate. Output dimensions come from source, format/properties from

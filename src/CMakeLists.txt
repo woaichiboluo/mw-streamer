@@ -129,20 +129,9 @@ foreach(target IN ITEMS mw_streamer mw_streamer_test_static)
 endforeach()
 
 if(BUILD_FRAME_CONVTER)
-    if(NOT CUDAToolkit_ROOT AND CUDA_TOOLKIT_ROOT_DIR)
-        set(CUDAToolkit_ROOT "${CUDA_TOOLKIT_ROOT_DIR}")
-    endif()
-    find_package(CUDAToolkit REQUIRED)
-    if(NOT CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX})
-        set(CMAKE_CUDA_COMPILER "${CUDAToolkit_NVCC_EXECUTABLE}")
-    endif()
-    enable_language(CUDA)
     find_package(OpenCV REQUIRED CONFIG COMPONENTS core)
     find_package(FFmpeg REQUIRED COMPONENTS SWSCALE)
-    set(MW_FRAME_CONVTER_SOURCES
-        frame_convter/opencv_cpu_convter.cc
-        frame_convter/opencv_cuda_convter.cc
-        frame_convter/cuda_pixels.cu)
+    set(MW_FRAME_CONVTER_SOURCES frame_convter/opencv_cpu_convter.cc)
     if(BUILD_SHARED)
         add_library(mw_frame_convter SHARED ${MW_FRAME_CONVTER_SOURCES})
         target_compile_definitions(mw_frame_convter PRIVATE MW_FRAME_CONVTER_BUILDING_LIBRARY)
@@ -155,11 +144,33 @@ if(BUILD_FRAME_CONVTER)
     add_library(mw::frame_convter ALIAS mw_frame_convter)
     target_include_directories(mw_frame_convter PRIVATE "${PROJECT_SOURCE_DIR}/src")
     target_compile_features(mw_frame_convter PUBLIC cxx_std_17)
-    set_target_properties(mw_frame_convter PROPERTIES
-        CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES
-        CUDA_RUNTIME_LIBRARY Shared)
-    target_link_libraries(mw_frame_convter
-        PUBLIC mw::streamer opencv_core CUDA::cudart
-        PRIVATE FFmpeg::swscale
-            CUDA::cuda_driver CUDA::nppicc CUDA::nppc)
+    target_compile_definitions(mw_frame_convter PUBLIC
+        MW_CONVTER_ENABLE_GPUMAT=$<BOOL:${MW_CONVTER_ENABLE_GPUMAT}>
+        MW_CONVTER_ENABLE_UMAT=$<BOOL:${MW_CONVTER_ENABLE_UMAT}>
+        MW_ENABLE_RKMPP=$<BOOL:${MW_ENABLE_RKMPP}>)
+    target_link_libraries(mw_frame_convter PUBLIC mw::streamer opencv_core
+        PRIVATE FFmpeg::swscale)
+    if(MW_CONVTER_ENABLE_GPUMAT)
+        if(NOT CUDAToolkit_ROOT AND CUDA_TOOLKIT_ROOT_DIR)
+            set(CUDAToolkit_ROOT "${CUDA_TOOLKIT_ROOT_DIR}")
+        endif()
+        find_package(CUDAToolkit REQUIRED)
+        if(NOT CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX})
+            set(CMAKE_CUDA_COMPILER "${CUDAToolkit_NVCC_EXECUTABLE}")
+        endif()
+        enable_language(CUDA)
+        target_sources(mw_frame_convter PRIVATE
+            frame_convter/opencv_cuda_convter.cc frame_convter/cuda_pixels.cu)
+        set_target_properties(mw_frame_convter PROPERTIES
+            CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES
+            CUDA_RUNTIME_LIBRARY Shared)
+        target_link_libraries(mw_frame_convter PUBLIC CUDA::cudart
+            PRIVATE CUDA::cuda_driver CUDA::nppicc CUDA::nppc)
+    endif()
+    if(MW_CONVTER_ENABLE_UMAT AND MW_ENABLE_RKMPP)
+        find_package(OpenCL REQUIRED)
+        find_package(RGA REQUIRED)
+        target_sources(mw_frame_convter PRIVATE frame_convter/opencv_rga_convter.cc)
+        target_link_libraries(mw_frame_convter PRIVATE OpenCL::OpenCL RGA::RGA)
+    endif()
 endif()

@@ -3,11 +3,14 @@
 
 #include "mw/frame_convter.h"
 
+#if !defined(MW_CONVTER_ENABLE_GPUMAT) || !defined(MW_CONVTER_ENABLE_UMAT) || \
+    !defined(MW_ENABLE_RKMPP)
+#error "Missing installed frame conversion feature definitions"
+#endif
+
 int main() {
   namespace ffmpeg = mw::streamer::ffmpeg;
   using mw::frame_convter::OpencvCpuConvter;
-  auto volatile allocate = &mw::frame_convter::OpencvCudaConvter::allocate;
-  if (allocate == nullptr) return 1;
   ffmpeg::Frame reference;
   reference->format = AV_PIX_FMT_YUV420P;
   reference->colorspace = AVCOL_SPC_BT709;
@@ -16,6 +19,17 @@ int main() {
   const cv::Mat image(48, 64, CV_8UC3, cv::Scalar(40, 120, 200));
   const auto frame = OpencvCpuConvter::ToFrame(image, reference);
   const auto restored = OpencvCpuConvter::ToMat(frame);
+#if MW_CONVTER_ENABLE_UMAT
+  const auto umat = OpencvCpuConvter::ToUMat(frame);
+  if (OpencvCpuConvter::ToFrame(umat, reference)->pts != 42) return 1;
+#if MW_ENABLE_RKMPP
+  auto volatile to_mat = &mw::frame_convter::OpencvRgaConvter::ToMat;
+  if (to_mat == nullptr) return 1;
+#endif
+#endif
+#if MW_CONVTER_ENABLE_GPUMAT
+  auto volatile allocate = &mw::frame_convter::OpencvCudaConvter::allocate;
+  if (allocate == nullptr) return 1;
   // Resolve the instance API and its static dependencies without requiring a
   // GPU. A CPU device must be rejected before initializing CUDA.
   ffmpeg::HwDeviceContext cpu(ffmpeg::HwDeviceType::kCpu);
@@ -24,6 +38,7 @@ int main() {
     return 1;
   } catch (const std::invalid_argument&) {
   }
+#endif
   if (frame->pts != 42 || frame->width != 64 || frame->height != 48) return 1;
   const auto pixel = restored.at<cv::Vec3b>(0, 0);
   return std::abs(static_cast<int>(pixel[0]) - 40) <= 4 &&

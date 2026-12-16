@@ -19,7 +19,9 @@ install(TARGETS mw_log mw_streamer EXPORT mw_streamerTargets
 # Only public SDK headers live in include/; implementation headers stay in src/.
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/"
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-    FILES_MATCHING PATTERN "*.h")
+    FILES_MATCHING PATTERN "*.h"
+    PATTERN "opencv_cuda_convter.h" EXCLUDE
+    PATTERN "opencv_rga_convter.h" EXCLUDE)
 
 if(NOT BUILD_SHARED)
     # The bundled SDK has no relocatable export of its own. Preserve its target
@@ -67,6 +69,14 @@ install(FILES
     DESTINATION "${mw_package_dir}")
 
 if(BUILD_FRAME_CONVTER)
+    if(MW_CONVTER_ENABLE_GPUMAT)
+        install(FILES "${PROJECT_SOURCE_DIR}/include/mw/frame_convter/opencv_cuda_convter.h"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/mw/frame_convter")
+    endif()
+    if(MW_CONVTER_ENABLE_UMAT AND MW_ENABLE_RKMPP)
+        install(FILES "${PROJECT_SOURCE_DIR}/include/mw/frame_convter/opencv_rga_convter.h"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/mw/frame_convter")
+    endif()
     set_target_properties(mw_frame_convter PROPERTIES EXPORT_NAME frame_convter)
     if(BUILD_SHARED)
         set_target_properties(mw_frame_convter PROPERTIES
@@ -80,6 +90,10 @@ if(BUILD_FRAME_CONVTER)
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
     set(mw_frame_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/mw_frame_convter")
+    if(NOT BUILD_SHARED AND MW_CONVTER_ENABLE_UMAT AND MW_ENABLE_RKMPP)
+        install(FILES "${PROJECT_SOURCE_DIR}/cmake/FindRGA.cmake"
+            DESTINATION "${mw_frame_package_dir}")
+    endif()
     configure_package_config_file(
         "${PROJECT_SOURCE_DIR}/cmake/mw_frame_convterConfig.cmake.in"
         "${PROJECT_BINARY_DIR}/mw_frame_convterConfig.cmake"

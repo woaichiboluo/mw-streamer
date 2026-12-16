@@ -234,11 +234,15 @@ ffmpeg::Frame OutputFrame(const ffmpeg::Frame& reference, int width,
   return output;
 }
 
-}  // namespace
+template <typename Image>
+void ValidateBgr(const Image& image) {
+  if (image.empty() || image.dims != 2 || image.type() != CV_8UC3 ||
+      image.step[0] > static_cast<std::size_t>(INT_MAX)) {
+    throw std::invalid_argument("需要有效的二维 CV_8UC3 图像");
+  }
+}
 
-cv::Mat OpencvCpuConvter::ToMat(const ffmpeg::Frame& frame) {
-  ValidateCpuPixels(frame);
-  cv::Mat output(frame->height, frame->width, CV_8UC3);
+void WriteBgr(const ffmpeg::Frame& frame, const cv::Mat& output) {
   if (output.step[0] > static_cast<std::size_t>(INT_MAX)) {
     throw std::invalid_argument("OpenCV 图像步长超过 FFmpeg 限制");
   }
@@ -252,15 +256,20 @@ cv::Mat OpencvCpuConvter::ToMat(const ffmpeg::Frame& frame) {
   target->data[0] = output.data;
   target->linesize[0] = static_cast<int>(output.step[0]);
   ConvertPixels(*frame.get(), *target.get());
+}
+
+}  // namespace
+
+cv::Mat OpencvCpuConvter::ToMat(const ffmpeg::Frame& frame) {
+  ValidateCpuPixels(frame);
+  cv::Mat output(frame->height, frame->width, CV_8UC3);
+  WriteBgr(frame, output);
   return output;
 }
 
 ffmpeg::Frame OpencvCpuConvter::ToFrame(const cv::Mat& image,
                                         const ffmpeg::Frame& reference) {
-  if (image.empty() || image.dims != 2 || image.type() != CV_8UC3 ||
-      image.step[0] > static_cast<std::size_t>(INT_MAX)) {
-    throw std::invalid_argument("需要有效的二维 CV_8UC3 图像");
-  }
+  ValidateBgr(image);
   auto output = OutputFrame(reference, image.cols, image.rows);
   ffmpeg::Frame source;
   source.CopyPropertiesFrom(reference);
@@ -274,6 +283,35 @@ ffmpeg::Frame OpencvCpuConvter::ToFrame(const cv::Mat& image,
   ConvertPixels(*source.get(), *output.get());
   return output;
 }
+
+#if MW_CONVTER_ENABLE_UMAT
+cv::UMat OpencvCpuConvter::ToUMat(const cv::Mat& image) {
+  ValidateBgr(image);
+  cv::UMat output;
+  image.copyTo(output);
+  return output;
+}
+
+cv::UMat OpencvCpuConvter::ToUMat(const ffmpeg::Frame& frame) {
+  ValidateCpuPixels(frame);
+  cv::UMat output(frame->height, frame->width, CV_8UC3);
+  WriteBgr(frame, output.getMat(cv::ACCESS_WRITE));
+  return output;
+}
+
+cv::Mat OpencvCpuConvter::ToMat(const cv::UMat& image) {
+  ValidateBgr(image);
+  cv::Mat output;
+  image.copyTo(output);
+  return output;
+}
+
+ffmpeg::Frame OpencvCpuConvter::ToFrame(const cv::UMat& image,
+                                        const ffmpeg::Frame& reference) {
+  ValidateBgr(image);
+  return ToFrame(image.getMat(cv::ACCESS_READ), reference);
+}
+#endif
 
 ffmpeg::Frame OpencvCpuConvter::Convert(const ffmpeg::Frame& source,
                                         const ffmpeg::Frame& reference) {
