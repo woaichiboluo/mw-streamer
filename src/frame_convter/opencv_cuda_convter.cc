@@ -136,40 +136,28 @@ Color ReadColor(const AVFrame& frame, AVPixelFormat format) {
   return color;
 }
 
-internal::ColorMatrix ColorMatrix(const Color& color, RgbOrder order,
-                                  bool to_rgb) {
-  if (order != RgbOrder::kRgb && order != RgbOrder::kBgr) {
-    throw std::invalid_argument("RGB 通道顺序无效");
-  }
+internal::ColorMatrix ColorMatrix(const Color& color, bool to_bgr) {
   const float kr = color.kr;
   const float kb = color.kb;
   const float kg = 1.0F - kr - kb;
   internal::ColorMatrix matrix{};
-  if (to_rgb) {
+  if (to_bgr) {
     const float y = 255.0F / color.y_span;
     const float c = 255.0F / color.c_span;
-    matrix = {{{y, 0, 2 * (1 - kr) * c, 0},
+    matrix = {{{y, 2 * (1 - kb) * c, 0, 0},
                {y, -2 * kb * (1 - kb) / kg * c, -2 * kr * (1 - kr) / kg * c, 0},
-               {y, 2 * (1 - kb) * c, 0, 0}}};
+               {y, 0, 2 * (1 - kr) * c, 0}}};
     for (auto& row : matrix.values) {
       row[3] = -row[0] * color.y_offset - (row[1] + row[2]) * color.c_offset;
-    }
-    if (order == RgbOrder::kBgr) {
-      for (int column = 0; column < 4; ++column) {
-        std::swap(matrix.values[0][column], matrix.values[2][column]);
-      }
     }
   } else {
     const float y = color.y_span / 255.0F;
     const float c = color.c_span / 255.0F;
-    matrix = {{{kr * y, kg * y, kb * y, color.y_offset},
-               {-kr / (2 * (1 - kb)) * c, -kg / (2 * (1 - kb)) * c, 0.5F * c,
+    matrix = {{{kb * y, kg * y, kr * y, color.y_offset},
+               {0.5F * c, -kg / (2 * (1 - kb)) * c, -kr / (2 * (1 - kb)) * c,
                 color.c_offset},
-               {0.5F * c, -kg / (2 * (1 - kr)) * c, -kb / (2 * (1 - kr)) * c,
+               {-kb / (2 * (1 - kr)) * c, -kg / (2 * (1 - kr)) * c, 0.5F * c,
                 color.c_offset}}};
-    if (order == RgbOrder::kBgr) {
-      for (auto& row : matrix.values) std::swap(row[0], row[2]);
-    }
   }
   return matrix;
 }
@@ -348,14 +336,14 @@ ffmpeg::Frame OpencvCudaConvter::allocate(const ffmpeg::Frame& reference,
 }
 
 cv::cuda::GpuMat OpencvCudaConvter::ToMat(const ffmpeg::Frame& frame,
-                                          RgbOrder order, cudaStream_t stream) {
+                                          cudaStream_t stream) {
   const auto& context = FrameContext(frame);
   CheckSize(frame->width, frame->height);
   if (frame->width > context.width || frame->height > context.height) {
     throw std::invalid_argument("CUDA 帧尺寸超过硬件帧池尺寸");
   }
   const auto color = ReadColor(*frame.get(), context.sw_format);
-  const auto matrix = ColorMatrix(color, order, true);
+  const auto matrix = ColorMatrix(color, true);
   const auto& device =
       *static_cast<const AVCUDADeviceContext*>(context.device_ctx->hwctx);
   impl_->CheckDevice(device.cuda_ctx);
@@ -400,7 +388,7 @@ cv::cuda::GpuMat OpencvCudaConvter::ToMat(const ffmpeg::Frame& frame,
 
 ffmpeg::Frame OpencvCudaConvter::ToFrame(const cv::cuda::GpuMat& image,
                                          const ffmpeg::Frame& reference,
-                                         RgbOrder order, cudaStream_t stream) {
+                                         cudaStream_t stream) {
   if (image.empty() || image.type() != CV_8UC3 ||
       image.step < static_cast<std::size_t>(image.cols) * 3 ||
       image.step > static_cast<std::size_t>(INT_MAX)) {
@@ -409,7 +397,7 @@ ffmpeg::Frame OpencvCudaConvter::ToFrame(const cv::cuda::GpuMat& image,
   CheckSize(image.cols, image.rows);
   const auto& context = FrameContext(reference);
   const auto color = ReadColor(*reference.get(), context.sw_format);
-  const auto matrix = ColorMatrix(color, order, false);
+  const auto matrix = ColorMatrix(color, false);
   const auto& device =
       *static_cast<const AVCUDADeviceContext*>(context.device_ctx->hwctx);
   impl_->CheckDevice(device.cuda_ctx);

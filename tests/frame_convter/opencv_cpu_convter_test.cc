@@ -17,7 +17,6 @@ extern "C" {
 namespace {
 
 using mw::frame_convter::OpencvCpuConvter;
-using mw::frame_convter::RgbOrder;
 namespace ffmpeg = mw::streamer::ffmpeg;
 
 ffmpeg::Frame Reference(AVPixelFormat format) {
@@ -87,10 +86,6 @@ TEST_CASE(
   storage.setTo(cv::Scalar(0, 0, 0));
   auto bgr = OpencvCpuConvter::ToMat(frame);
   CheckNear(bgr, cv::Vec3b(17, 80, 220), 0);
-  auto rgb = OpencvCpuConvter::ToMat(frame, RgbOrder::kRgb);
-  CheckNear(rgb, cv::Vec3b(220, 80, 17), 0);
-  auto rgb_frame = OpencvCpuConvter::ToFrame(rgb, reference, RgbOrder::kRgb);
-  CheckNear(OpencvCpuConvter::ToMat(rgb_frame), cv::Vec3b(17, 80, 220), 0);
   frame.Unref();
   CheckNear(bgr, cv::Vec3b(17, 80, 220), 0);
 }
@@ -100,10 +95,8 @@ TEST_CASE("CPU frame conversion uses native range and matrix metadata",
   SECTION("limited and full luma are interpreted differently") {
     auto limited = Gray(AVCOL_RANGE_MPEG, 16);
     auto full = Gray(AVCOL_RANGE_JPEG, 16);
-    CheckNear(OpencvCpuConvter::ToMat(limited, RgbOrder::kBgr),
-              cv::Vec3b(0, 0, 0), 1);
-    CheckNear(OpencvCpuConvter::ToMat(full, RgbOrder::kBgr),
-              cv::Vec3b(16, 16, 16), 1);
+    CheckNear(OpencvCpuConvter::ToMat(limited), cv::Vec3b(0, 0, 0), 1);
+    CheckNear(OpencvCpuConvter::ToMat(full), cv::Vec3b(16, 16, 16), 1);
   }
   SECTION("BT601 and BT709 red samples") {
     const bool bt709 = GENERATE(false, true);
@@ -115,8 +108,7 @@ TEST_CASE("CPU frame conversion uses native range and matrix metadata",
       std::fill_n(frame->data[2] + row * frame->linesize[2], frame->width / 2,
                   240);
     }
-    CheckNear(OpencvCpuConvter::ToMat(frame, RgbOrder::kBgr),
-              cv::Vec3b(0, 0, 255), 3);
+    CheckNear(OpencvCpuConvter::ToMat(frame), cv::Vec3b(0, 0, 255), 3);
   }
 }
 
@@ -164,7 +156,7 @@ TEST_CASE("CPU frame conversion accepts bottom-up software frames",
   auto frame = OpencvCpuConvter::ToFrame(image, reference);
   frame->data[0] += (frame->height - 1) * frame->linesize[0];
   frame->linesize[0] = -frame->linesize[0];
-  const auto flipped = OpencvCpuConvter::ToMat(frame, RgbOrder::kBgr);
+  const auto flipped = OpencvCpuConvter::ToMat(frame);
   for (int row = 0; row < image.rows; ++row) {
     CheckNear(flipped.row(row),
               cv::Vec3b(static_cast<std::uint8_t>((image.rows - row - 1) * 10),
@@ -186,8 +178,7 @@ TEST_CASE("CPU frame conversion supports planar packed and high-depth YUV",
   REQUIRE(frame->format == format);
   REQUIRE(frame->width == input.cols);
   REQUIRE(frame->height == input.rows);
-  CheckNear(OpencvCpuConvter::ToMat(frame, RgbOrder::kBgr),
-            cv::Vec3b(40, 120, 200), 4);
+  CheckNear(OpencvCpuConvter::ToMat(frame), cv::Vec3b(40, 120, 200), 4);
   REQUIRE(frame->pts == reference->pts);
   REQUIRE(frame->duration == reference->duration);
   REQUIRE(frame->time_base.num == 1);
@@ -228,8 +219,7 @@ TEST_CASE("CPU frame Convert uses reference format and source dimensions",
   }
   // libswscale's RGB output rounding can differ at the final rows even for
   // uniform white; the YUV layout conversion above must remain exact.
-  CheckNear(OpencvCpuConvter::ToMat(converted, RgbOrder::kBgr),
-            cv::Vec3b(255, 255, 255), 3);
+  CheckNear(OpencvCpuConvter::ToMat(converted), cv::Vec3b(255, 255, 255), 3);
 }
 
 TEST_CASE(
@@ -251,8 +241,7 @@ TEST_CASE(
   REQUIRE(std::abs(static_cast<int>(converted->data[2][0]) - 240) <= 3);
   // Matrix conversion quantizes YUV before ToMat performs a second conversion.
   // Verify native YUV values above and allow the accumulated RGB rounding here.
-  CheckNear(OpencvCpuConvter::ToMat(converted, RgbOrder::kBgr),
-            cv::Vec3b(0, 0, 255), 6);
+  CheckNear(OpencvCpuConvter::ToMat(converted), cv::Vec3b(0, 0, 255), 6);
 }
 
 TEST_CASE("CPU frame Convert resamples a changed chroma location",
@@ -337,7 +326,7 @@ TEST_CASE("CPU frame conversion rejects invalid inputs and missing color data",
   auto reference = Reference(AV_PIX_FMT_YUV420P);
   cv::Mat image(10, 18, CV_8UC3, cv::Scalar(0, 0, 0));
   SECTION("empty or wrong-type Mat") {
-    REQUIRE_THROWS_AS(OpencvCpuConvter::ToFrame({}, reference),
+    REQUIRE_THROWS_AS(OpencvCpuConvter::ToFrame(cv::Mat{}, reference),
                       std::invalid_argument);
     cv::Mat gray(10, 18, CV_8UC1);
     REQUIRE_THROWS_AS(OpencvCpuConvter::ToFrame(gray, reference),
@@ -345,8 +334,7 @@ TEST_CASE("CPU frame conversion rejects invalid inputs and missing color data",
   }
   SECTION("unsupported color matrix") {
     valid->colorspace = AVCOL_SPC_BT2020_CL;
-    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid, RgbOrder::kBgr),
-                      std::invalid_argument);
+    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid), std::invalid_argument);
   }
   SECTION("missing color range") {
     reference->color_range = AVCOL_RANGE_UNSPECIFIED;
@@ -358,28 +346,23 @@ TEST_CASE("CPU frame conversion rejects invalid inputs and missing color data",
     REQUIRE_THROWS_AS(OpencvCpuConvter::ToFrame(image, reference),
                       std::invalid_argument);
     valid->format = AV_PIX_FMT_CUDA;
-    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid, RgbOrder::kBgr),
-                      std::invalid_argument);
+    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid), std::invalid_argument);
   }
   SECTION("missing source data") {
     auto empty = Reference(AV_PIX_FMT_YUV420P);
-    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(empty, RgbOrder::kBgr),
-                      std::invalid_argument);
+    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(empty), std::invalid_argument);
   }
   SECTION("invalid source stride") {
     valid->linesize[0] = 1;
-    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid, RgbOrder::kBgr),
-                      std::invalid_argument);
+    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid), std::invalid_argument);
   }
   SECTION("moved-from frame") {
     auto owner = std::move(valid);
-    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid, RgbOrder::kBgr),
-                      std::invalid_argument);
+    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid), std::invalid_argument);
   }
   SECTION("HDR conversion requires an explicit tone mapper") {
     valid->color_trc = AVCOL_TRC_SMPTE2084;
-    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid, RgbOrder::kBgr),
-                      std::invalid_argument);
+    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid), std::invalid_argument);
   }
   SECTION("Convert cannot silently change transfer functions") {
     reference->color_trc = AVCOL_TRC_GAMMA22;
@@ -390,14 +373,6 @@ TEST_CASE("CPU frame conversion rejects invalid inputs and missing color data",
     reference->color_primaries = AVCOL_PRI_BT2020;
     REQUIRE_THROWS_AS(OpencvCpuConvter::Convert(valid, reference),
                       std::invalid_argument);
-  }
-  SECTION("invalid RGB order") {
-    const auto invalid_order = static_cast<RgbOrder>(999);
-    REQUIRE_THROWS_AS(OpencvCpuConvter::ToMat(valid, invalid_order),
-                      std::invalid_argument);
-    REQUIRE_THROWS_AS(
-        OpencvCpuConvter::ToFrame(image, reference, invalid_order),
-        std::invalid_argument);
   }
 }
 

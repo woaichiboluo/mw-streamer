@@ -36,7 +36,6 @@ extern "C" {
 namespace {
 
 using mw::frame_convter::OpencvCudaConvter;
-using mw::frame_convter::RgbOrder;
 namespace ffmpeg = mw::streamer::ffmpeg;
 
 class TestContextBinding final {
@@ -216,7 +215,7 @@ void CheckYuv(const ffmpeg::Frame& frame, int y, int u, int v,
   }
 }
 
-TEST_CASE("CUDA conversion honors NV12 and P010 matrix range and RGB order",
+TEST_CASE("CUDA conversion honors NV12 and P010 matrix range and BGR order",
           "[.][frame-convter][cuda]") {
   const auto format = GENERATE(AV_PIX_FMT_NV12, AV_PIX_FMT_P010LE);
   const auto matrix =
@@ -237,18 +236,16 @@ TEST_CASE("CUDA conversion honors NV12 and P010 matrix range and RGB order",
     const auto expected = static_cast<std::uint8_t>(white ? 255 : 0);
     CheckPixels(bgr, cv::Vec3b(expected, expected, expected));
   }
-  SECTION("red uses native matrix with explicit and default channel order") {
+  SECTION("red uses native matrix in BGR order") {
     const int y = limited ? (bt709 ? 63 : 81) : (bt709 ? 54 : 76);
     const int u = limited ? (bt709 ? 102 : 90) : (bt709 ? 99 : 85);
     const int v = limited ? 240 : 255;
     auto software = SoftwareSample(format, matrix, range, y, u, v);
     auto frame = converter.CpuFrameToCuda(software);
     auto bgr = converter.ToMat(frame);
-    auto rgb = converter.ToMat(frame, RgbOrder::kRgb);
     REQUIRE(cudaStreamSynchronize(nullptr) == cudaSuccess);
     frame.Unref();
     CheckPixels(bgr, cv::Vec3b(0, 0, 255));
-    CheckPixels(rgb, cv::Vec3b(255, 0, 0));
   }
 }
 
@@ -258,21 +255,18 @@ TEST_CASE("CUDA reverse conversion owns pixels and inherits reference metadata",
   const auto matrix =
       GENERATE(AVCOL_SPC_SMPTE170M, AVCOL_SPC_BT709, AVCOL_SPC_UNSPECIFIED);
   const auto range = GENERATE(AVCOL_RANGE_MPEG, AVCOL_RANGE_JPEG);
-  const auto order = GENERATE(RgbOrder::kBgr, RgbOrder::kRgb);
   auto device = PrimaryDevice();
   OpencvCudaConvter converter(device, 0);
   auto software = SoftwareSample(format, matrix, range, 128, 128, 128);
   auto reference = converter.CpuFrameToCuda(software);
   reference->crop_left = 2;
   reference->crop_right = 2;
-  cv::Mat input(
-      16, 28, CV_8UC3,
-      order == RgbOrder::kBgr ? cv::Scalar(0, 0, 255) : cv::Scalar(255, 0, 0));
+  cv::Mat input(16, 28, CV_8UC3, cv::Scalar(0, 0, 255));
   cv::cuda::GpuMat storage;
   storage.upload(input);
   auto image = storage(cv::Rect(3, 2, 20, 12));
   REQUIRE_FALSE(image.isContinuous());
-  auto frame = converter.ToFrame(image, reference, order);
+  auto frame = converter.ToFrame(image, reference);
   REQUIRE(frame->format == AV_PIX_FMT_CUDA);
   REQUIRE(frame->width == 20);
   REQUIRE(frame->height == 12);
@@ -308,7 +302,7 @@ TEST_CASE("CUDA reverse conversion owns pixels and inherits reference metadata",
   CheckPixels(converter.ToMat(frame), cv::Vec3b(0, 0, 255), 5);
 }
 
-TEST_CASE("CUDA reverse conversion defaults to OpenCV BGR order",
+TEST_CASE("CUDA reverse conversion uses OpenCV BGR order",
           "[.][frame-convter][cuda]") {
   auto device = PrimaryDevice();
   OpencvCudaConvter converter(device, 0);
@@ -377,12 +371,6 @@ TEST_CASE(
     --frame->width;
     REQUIRE_THROWS_AS(converter.ToMat(frame), std::invalid_argument);
   }
-  SECTION("invalid RGB order") {
-    const auto order = static_cast<RgbOrder>(999);
-    REQUIRE_THROWS_AS(converter.ToMat(frame, order), std::invalid_argument);
-    REQUIRE_THROWS_AS(converter.ToFrame(image, frame, order),
-                      std::invalid_argument);
-  }
   SECTION("unsupported hardware software format") {
     auto* pool =
         reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
@@ -435,11 +423,10 @@ TEST_CASE("CUDA conversions reject streams belonging to another context",
     TestContextBinding binding(cuda->cuda_ctx);
     foreign.emplace();
   }
-  REQUIRE_THROWS_AS(converter.ToMat(frame, RgbOrder::kBgr, foreign->get()),
+  REQUIRE_THROWS_AS(converter.ToMat(frame, foreign->get()),
                     std::invalid_argument);
-  REQUIRE_THROWS_AS(
-      converter.ToFrame(image, frame, RgbOrder::kBgr, foreign->get()),
-      std::invalid_argument);
+  REQUIRE_THROWS_AS(converter.ToFrame(image, frame, foreign->get()),
+                    std::invalid_argument);
   REQUIRE_THROWS_AS(converter.CpuFrameToCuda(software, foreign->get()),
                     std::invalid_argument);
   CUcontext restored = nullptr;
@@ -486,11 +473,10 @@ TEST_CASE("CUDA conversion samples chroma according to native chroma location",
   REQUIRE(std::abs(second_blue - expected_second) <= 3);
 }
 
-TEST_CASE("CUDA NV12 center conversion averages each RGB two-by-two block",
+TEST_CASE("CUDA NV12 center conversion averages each BGR two-by-two block",
           "[.][frame-convter][cuda]") {
   const auto matrix =
       GENERATE(AVCOL_SPC_SMPTE170M, AVCOL_SPC_BT709, AVCOL_SPC_BT2020_NCL);
-  const auto order = GENERATE(RgbOrder::kBgr, RgbOrder::kRgb);
   const double kr = matrix == AVCOL_SPC_SMPTE170M
                         ? 0.299
                         : (matrix == AVCOL_SPC_BT709 ? 0.2126 : 0.2627);
@@ -513,11 +499,7 @@ TEST_CASE("CUDA NV12 center conversion averages each RGB two-by-two block",
   cv::Mat host(12, 20, CV_8UC3);
   for (int row = 0; row < host.rows; ++row) {
     for (int column = 0; column < host.cols; ++column) {
-      auto pixel = bgr[(row % 2) * 2 + column % 2];
-      if (order == RgbOrder::kRgb) {
-        std::swap(pixel[0], pixel[2]);
-      }
-      host.at<cv::Vec3b>(row, column) = pixel;
+      host.at<cv::Vec3b>(row, column) = bgr[(row % 2) * 2 + column % 2];
     }
   }
   auto device = PrimaryDevice();
@@ -528,7 +510,7 @@ TEST_CASE("CUDA NV12 center conversion averages each RGB two-by-two block",
   auto reference = converter.CpuFrameToCuda(software);
   cv::cuda::GpuMat image;
   image.upload(host);
-  auto output = converter.ToFrame(image, reference, order);
+  auto output = converter.ToFrame(image, reference);
   auto downloaded = Download(output);
   for (int row = 0; row < downloaded->height; ++row) {
     const auto* pixels = downloaded->data[0] + row * downloaded->linesize[0];
@@ -609,10 +591,10 @@ TEST_CASE("CUDA conversions share a caller supplied nonblocking stream",
   TestStream stream;
   auto opencv_stream = cv::cuda::StreamAccessor::wrapStream(stream.get());
   uploaded = converter.CpuFrameToCuda(software, stream.get());
-  bgr = converter.ToMat(uploaded, RgbOrder::kBgr, stream.get());
+  bgr = converter.ToMat(uploaded, stream.get());
   bgr.download(downloaded, opencv_stream);
   bgr.setTo(cv::Scalar(0, 0, 255), opencv_stream);
-  output = converter.ToFrame(bgr, uploaded, RgbOrder::kBgr, stream.get());
+  output = converter.ToFrame(bgr, uploaded, stream.get());
   REQUIRE(cudaStreamSynchronize(stream.get()) == cudaSuccess);
   REQUIRE(downloaded.type() == CV_8UC3);
   REQUIRE(cv::countNonZero(downloaded.reshape(1)) == 0);
@@ -832,10 +814,9 @@ TEST_CASE(
         check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         for (auto& result : results[index]) {
           result.uploaded = converter.CpuFrameToCuda(sources[index], stream);
-          result.image =
-              converter.ToMat(result.uploaded, RgbOrder::kBgr, stream);
-          result.output = converter.ToFrame(result.image, result.uploaded,
-                                            RgbOrder::kBgr, stream);
+          result.image = converter.ToMat(result.uploaded, stream);
+          result.output =
+              converter.ToFrame(result.image, result.uploaded, stream);
           check_cuda(cudaStreamSynchronize(stream));
         }
         check_cuda(cudaStreamDestroy(stream));

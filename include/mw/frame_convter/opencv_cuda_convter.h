@@ -8,7 +8,6 @@
 #include <opencv2/core/cuda.hpp>
 
 #include "mw/export.h"
-#include "mw/frame_convter/rgb_order.h"
 #include "mw/streamer/ffmpeg/frame.h"
 #include "mw/streamer/ffmpeg/hw_device_context.h"
 
@@ -72,23 +71,21 @@ class MW_FRAME_CONVTER_API OpencvCudaConvter final {
   streamer::ffmpeg::Frame CpuFrameToCuda(const streamer::ffmpeg::Frame& source,
                                          cudaStream_t stream = nullptr);
 
-  // Produces CV_8UC3 on OpenCV's current device, quantizing RGB to eight bits
+  // Produces BGR CV_8UC3 on OpenCV's current device, quantizing to eight bits
   // per channel. NV12/P010 source frames must have initialized hw_frames_ctx.
   // The frame must belong to this converter's CUDA context.
   cv::cuda::GpuMat ToMat(const streamer::ffmpeg::Frame& frame,
-                         RgbOrder order = RgbOrder::kBgr,
                          cudaStream_t stream = nullptr);
 
-  // Accepts CV_8UC3 on OpenCV's current CUDA context (including pitched ROIs).
-  // reference supplies hw_frames_ctx/device, underlying NV12/P010 format and
-  // properties; it need not contain pixels. Dimensions come from image and
+  // Accepts BGR CV_8UC3 on OpenCV's current CUDA context (including pitched
+  // ROIs). reference supplies hw_frames_ctx/device, underlying NV12/P010 format
+  // and properties; it need not contain pixels. Dimensions come from image and
   // must be even. Crop is cleared. The output retains its pool/device refs.
   // Invalid input, unsupported color metadata and context mismatches throw
   // std::invalid_argument.
   // reference must belong to this converter's CUDA context.
   streamer::ffmpeg::Frame ToFrame(const cv::cuda::GpuMat& image,
                                   const streamer::ffmpeg::Frame& reference,
-                                  RgbOrder order = RgbOrder::kBgr,
                                   cudaStream_t stream = nullptr);
 
  private:

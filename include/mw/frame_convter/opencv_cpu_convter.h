@@ -4,7 +4,6 @@
 #include <opencv2/core/mat.hpp>
 
 #include "mw/export.h"
-#include "mw/frame_convter/rgb_order.h"
 #include "mw/streamer/ffmpeg/frame.h"
 
 namespace mw::frame_convter {
@@ -20,17 +19,16 @@ class MW_FRAME_CONVTER_API OpencvCpuConvter final {
  public:
   OpencvCpuConvter() = delete;
 
-  // Produces CV_8UC3 in OpenCV's BGR order by default. Converting a
+  // Produces CV_8UC3 in OpenCV's BGR order. Converting a
   // high-bit-depth frame to this image quantizes to 8 bits per RGB channel.
-  static cv::Mat ToMat(const streamer::ffmpeg::Frame& frame,
-                       RgbOrder order = RgbOrder::kBgr);
+  static cv::Mat ToMat(const streamer::ffmpeg::Frame& frame);
 
-  // Accepts CV_8UC3. Output dimensions come from image; format and properties
-  // come from reference. Reference is a CPU frame/template and need not contain
-  // pixels. Crop offsets are cleared because the returned pixels are new.
+  // Accepts BGR CV_8UC3. Output dimensions come from image; format and
+  // properties come from reference. Reference is a CPU frame/template and need
+  // not contain pixels. Crop offsets are cleared because the returned pixels
+  // are new.
   static streamer::ffmpeg::Frame ToFrame(
-      const cv::Mat& image, const streamer::ffmpeg::Frame& reference,
-      RgbOrder order = RgbOrder::kBgr);
+      const cv::Mat& image, const streamer::ffmpeg::Frame& reference);
 
   // Converts directly between supported CPU formats without an RGB8
   // intermediate. Output dimensions come from source, format/properties from

@@ -59,16 +59,6 @@ void ValidateCpuPixels(const streamer::ffmpeg::Frame& frame) {
   }
 }
 
-AVPixelFormat RgbFormat(RgbOrder order) {
-  switch (order) {
-    case RgbOrder::kRgb:
-      return AV_PIX_FMT_RGB24;
-    case RgbOrder::kBgr:
-      return AV_PIX_FMT_BGR24;
-  }
-  throw std::invalid_argument("RGB 通道顺序无效");
-}
-
 bool IsRgb(const AVFrame& frame) {
   const auto* description =
       av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame.format));
@@ -246,16 +236,15 @@ ffmpeg::Frame OutputFrame(const ffmpeg::Frame& reference, int width,
 
 }  // namespace
 
-cv::Mat OpencvCpuConvter::ToMat(const ffmpeg::Frame& frame, RgbOrder order) {
+cv::Mat OpencvCpuConvter::ToMat(const ffmpeg::Frame& frame) {
   ValidateCpuPixels(frame);
-  const auto format = RgbFormat(order);
   cv::Mat output(frame->height, frame->width, CV_8UC3);
   if (output.step[0] > static_cast<std::size_t>(INT_MAX)) {
     throw std::invalid_argument("OpenCV 图像步长超过 FFmpeg 限制");
   }
   ffmpeg::Frame target;
   target.CopyPropertiesFrom(frame);
-  target->format = format;
+  target->format = AV_PIX_FMT_BGR24;
   target->width = output.cols;
   target->height = output.rows;
   target->colorspace = AVCOL_SPC_RGB;
@@ -267,8 +256,7 @@ cv::Mat OpencvCpuConvter::ToMat(const ffmpeg::Frame& frame, RgbOrder order) {
 }
 
 ffmpeg::Frame OpencvCpuConvter::ToFrame(const cv::Mat& image,
-                                        const ffmpeg::Frame& reference,
-                                        RgbOrder order) {
+                                        const ffmpeg::Frame& reference) {
   if (image.empty() || image.dims != 2 || image.type() != CV_8UC3 ||
       image.step[0] > static_cast<std::size_t>(INT_MAX)) {
     throw std::invalid_argument("需要有效的二维 CV_8UC3 图像");
@@ -276,7 +264,7 @@ ffmpeg::Frame OpencvCpuConvter::ToFrame(const cv::Mat& image,
   auto output = OutputFrame(reference, image.cols, image.rows);
   ffmpeg::Frame source;
   source.CopyPropertiesFrom(reference);
-  source->format = RgbFormat(order);
+  source->format = AV_PIX_FMT_BGR24;
   source->width = image.cols;
   source->height = image.rows;
   source->colorspace = AVCOL_SPC_RGB;
