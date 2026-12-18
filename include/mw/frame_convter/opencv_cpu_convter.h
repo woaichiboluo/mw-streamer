@@ -4,7 +4,7 @@
 #include <opencv2/core/mat.hpp>
 
 #include "mw/export.h"
-#include "mw/streamer/ffmpeg/frame.h"
+#include "mw/frame_convter/image_convter.h"
 
 namespace mw::frame_convter {
 
@@ -15,9 +15,21 @@ namespace mw::frame_convter {
 // Calls are synchronous and independent, and may run concurrently. Inputs must
 // remain alive and read-only for the call. Returned buffers are independently
 // owned; an OpenCV ROI and padded/negative FFmpeg linesizes are supported.
-class MW_FRAME_CONVTER_API OpencvCpuConvter final {
+class MW_FRAME_CONVTER_API OpencvCpuConvter final : public ImageConvter {
  public:
-  OpencvCpuConvter() = delete;
+  image::ImageBackend backend() const noexcept override {
+    return image::ImageBackend::kMat;
+  }
+  streamer::ffmpeg::Frame Allocate(const streamer::ffmpeg::Frame& reference,
+                                   int width, int height) override;
+  image::Image AllocateImage(int width, int height) override;
+  image::Image ToImage(const streamer::ffmpeg::Frame& source,
+                       image::Stream& stream) override;
+  streamer::ffmpeg::Frame ToFrame(const image::Image& pixels,
+                                  const streamer::ffmpeg::Frame& reference,
+                                  image::Stream& stream) override;
+
+  OpencvCpuConvter() = default;
 
   // Produces CV_8UC3 in OpenCV's BGR order. Converting a
   // high-bit-depth frame to this image quantizes to 8 bits per RGB channel.

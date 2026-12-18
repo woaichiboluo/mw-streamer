@@ -21,6 +21,7 @@ extern "C" {
 #include "cuda_pixels.h"
 #include "frame_convter/cuda_buffer_pool.h"
 #include "frame_convter/hw_frame_pool.h"
+#include "mw/image/opencv.h"
 #include "mw/streamer/ffmpeg/error.h"
 
 namespace mw::frame_convter {
@@ -476,6 +477,14 @@ ffmpeg::Frame OpencvCudaConvter::CpuFrameToCuda(const ffmpeg::Frame& source,
     throw;
   }
   return output;
+}
+
+image::Image OpencvCudaConvter::AllocateImage(int width, int height) {
+  CheckSize(width, height);
+  ContextScope scope(impl_->context);
+  auto result = image::GpuMatAllocator::Allocate({width, height}, image::kU8C3);
+  scope.Finish();
+  return result;
 }
 
 }  // namespace mw::frame_convter

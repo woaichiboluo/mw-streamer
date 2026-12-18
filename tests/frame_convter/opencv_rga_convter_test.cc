@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "mw/frame_convter/opencv_cpu_convter.h"
+#include "mw/image/opencv.h"
 
 extern "C" {
 #include <libavutil/hwcontext.h>
@@ -69,6 +70,37 @@ void CheckSample(const cv::UMat& image) {
   CHECK(std::abs(bgr[0] - 30) <= 4);
   CHECK(std::abs(bgr[1] - 72) <= 4);
   CHECK(std::abs(bgr[2] - 209) <= 4);
+}
+
+TEST_CASE("Image retains RGA output and passes it back without remapping",
+          "[image][rga]") {
+  ffmpeg::HwDeviceContext device(ffmpeg::HwDeviceType::kRkmpp);
+  OpencvRgaConvter converter(device);
+  const auto source = UploadSample(device);
+  auto image = mw::image::WrapUMat(converter.ToMat(source));
+  auto roi = image.Roi({64, 32, 160, 120});
+  REQUIRE(AsUMat(roi).u == AsUMat(image).u);
+  auto output = converter.ToFrame(AsUMat(image), source);
+  CHECK(output->pts == source->pts);
+  image.Release();
+  CheckSample(AsUMat(roi));
+}
+
+TEST_CASE("Image clone survives recycling the RGA source",
+          "[image][clone][rga]") {
+  ffmpeg::HwDeviceContext device(ffmpeg::HwDeviceType::kRkmpp);
+  OpencvRgaConvter converter(device);
+  auto source = mw::image::WrapUMat(converter.ToMat(UploadSample(device)));
+  auto* handle = AsUMat(source).handle(cv::ACCESS_READ);
+  auto full = source.Clone();
+  auto roi = source.Roi({13, 23, 157, 97}).Clone();
+  REQUIRE(AsUMat(full).u->currAllocator != AsUMat(source).u->currAllocator);
+  REQUIRE(AsUMat(roi).size() == cv::Size(157, 97));
+  source.Release();
+  auto next = converter.ToMat(UploadSample(device, 180));
+  REQUIRE(next.handle(cv::ACCESS_READ) == handle);
+  CheckSample(AsUMat(full));
+  CheckSample(AsUMat(roi));
 }
 
 TEST_CASE("RGA retains BGR pixels in a UMat ROI after releasing its parent",
@@ -293,6 +325,36 @@ TEST_CASE("RGA allocates NV12 surfaces and rejects invalid inputs",
   invalid->color_range = AVCOL_RANGE_MPEG;
   invalid->color_trc = AVCOL_TRC_SMPTE2084;
   REQUIRE_THROWS_AS(converter.ToMat(invalid), std::invalid_argument);
+}
+
+TEST_CASE(
+    "RGA ImageConvter supports direct frames and imported BGR render targets",
+    "[image-convter][rga]") {
+  ffmpeg::HwDeviceContext device(ffmpeg::HwDeviceType::kRkmpp);
+  OpencvRgaConvter rga(device);
+  mw::frame_convter::ImageConvter& converter = rga;
+  mw::image::OpenClStream stream;
+  auto source = UploadSample(device);
+  auto direct = converter.Allocate(source, 320, 240);
+  CHECK(direct->width == 320);
+  CHECK(direct->pts == source->pts);
+  auto input = converter.ToImage(source, stream);
+  REQUIRE(input.backend() == converter.backend());
+  auto target = converter.AllocateImage(320, 240);
+  REQUIRE(AsUMat(input).u->currAllocator == AsUMat(target).u->currAllocator);
+  REQUIRE(AsUMat(input).u != AsUMat(target).u);
+  AsUMat(target).setTo(cv::Scalar(30, 72, 209));
+  auto output = converter.ToFrame(target, source, stream);
+  stream.Wait();
+  CHECK(output->width == 320);
+  CHECK(output->pts == source->pts);
+  CheckSample(AsUMat(converter.ToImage(output, stream)));
+  mw::image::CpuStream cpu;
+  REQUIRE_THROWS_AS(converter.ToImage(source, cpu), std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      converter.ToFrame(mw::image::WrapMat(cv::Mat(2, 2, CV_8UC3)), source,
+                        stream),
+      std::invalid_argument);
 }
 
 }  // namespace

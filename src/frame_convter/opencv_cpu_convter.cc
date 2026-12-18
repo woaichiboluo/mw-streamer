@@ -13,6 +13,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "mw/image/opencv.h"
 #include "mw/streamer/ffmpeg/error.h"
 
 namespace mw::frame_convter {
@@ -319,6 +320,17 @@ ffmpeg::Frame OpencvCpuConvter::Convert(const ffmpeg::Frame& source,
   auto output = OutputFrame(reference, source->width, source->height);
   ConvertPixels(*source.get(), *output.get());
   return output;
+}
+
+ffmpeg::Frame OpencvCpuConvter::Allocate(const ffmpeg::Frame& reference,
+                                         int width, int height) {
+  if (width <= 0 || height <= 0)
+    throw std::invalid_argument("Invalid CPU output dimensions");
+  return OutputFrame(reference, width, height);
+}
+
+image::Image OpencvCpuConvter::AllocateImage(int width, int height) {
+  return image::MatAllocator::Allocate({width, height}, image::kU8C3);
 }
 
 }  // namespace mw::frame_convter

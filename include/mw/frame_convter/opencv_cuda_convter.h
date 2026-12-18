@@ -8,7 +8,7 @@
 #include <opencv2/core/cuda.hpp>
 
 #include "mw/export.h"
-#include "mw/streamer/ffmpeg/frame.h"
+#include "mw/frame_convter/image_convter.h"
 #include "mw/streamer/ffmpeg/hw_device_context.h"
 
 namespace mw::frame_convter {
@@ -32,8 +32,20 @@ namespace mw::frame_convter {
 // converter only after calls finish, GPU work completes, and all pool-backed
 // GpuMats (including shallow copies and ROIs) have been released. Frames retain
 // their own device/pool references and may outlive the converter.
-class MW_FRAME_CONVTER_API OpencvCudaConvter final {
+class MW_FRAME_CONVTER_API OpencvCudaConvter final : public ImageConvter {
  public:
+  image::ImageBackend backend() const noexcept override {
+    return image::ImageBackend::kGpuMat;
+  }
+  streamer::ffmpeg::Frame Allocate(const streamer::ffmpeg::Frame& reference,
+                                   int width, int height) override;
+  image::Image AllocateImage(int width, int height) override;
+  image::Image ToImage(const streamer::ffmpeg::Frame& source,
+                       image::Stream& stream) override;
+  streamer::ffmpeg::Frame ToFrame(const image::Image& pixels,
+                                  const streamer::ffmpeg::Frame& reference,
+                                  image::Stream& stream) override;
+
   // Retains an initialized CUDA device and allocates pool_bytes on its context,
   // restoring the calling thread's context. Zero disables the GpuMat pool.
   // The first fitting ToMat output determines the fixed block shape. A full
@@ -41,7 +53,7 @@ class MW_FRAME_CONVTER_API OpencvCudaConvter final {
   // allocator. The budget limits the pool, not total live output memory.
   explicit OpencvCudaConvter(const streamer::ffmpeg::HwDeviceContext& device,
                              std::size_t pool_bytes = 256ULL * 1024 * 1024);
-  ~OpencvCudaConvter();
+  ~OpencvCudaConvter() override;
 
   OpencvCudaConvter(const OpencvCudaConvter&) = delete;
   OpencvCudaConvter& operator=(const OpencvCudaConvter&) = delete;

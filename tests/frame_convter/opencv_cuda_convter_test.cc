@@ -27,6 +27,7 @@ extern "C" {
 #include <libavutil/hwcontext_cuda.h>
 }
 
+#include "mw/image/opencv.h"
 #include "mw/streamer/ffmpeg/codec_context.h"
 #include "mw/streamer/ffmpeg/error.h"
 #include "mw/streamer/ffmpeg/hw_device_context.h"
@@ -1210,6 +1211,39 @@ TEST_CASE(
       (*output.frame)->hw_frames_ctx->data);
   REQUIRE(output_pool->device_ref->data == input_pool->device_ref->data);
   CheckYuv(Download(*output.frame), 129, 85, 166);
+}
+
+TEST_CASE("CUDA ImageConvter keeps all work on the caller stream",
+          "[.][image-convter][cuda]") {
+  auto device = PrimaryDevice();
+  OpencvCudaConvter cuda(device, 0);
+  mw::frame_convter::ImageConvter& converter = cuda;
+  auto software = SoftwareSample(AV_PIX_FMT_NV12, AVCOL_SPC_BT709,
+                                 AVCOL_RANGE_MPEG, 16, 128, 128);
+  software->chroma_location = AVCHROMA_LOC_LEFT;
+  ffmpeg::Frame uploaded, output;
+  mw::image::Image image, target;
+  TestStream external;
+  mw::image::CudaStream stream(
+      cv::cuda::StreamAccessor::wrapStream(external.get()));
+  uploaded = cuda.CpuFrameToCuda(software, external.get());
+  image = converter.ToImage(uploaded, stream);
+  REQUIRE(image.backend() == converter.backend());
+  target = converter.AllocateImage(image.width(), image.height());
+  auto native = AsGpuMat(target);
+  AsGpuMat(image).copyTo(native, stream.native());
+  native.setTo(cv::Scalar(0, 0, 255), stream.native());
+  output = converter.ToFrame(target, uploaded, stream);
+  stream.Wait();
+  CheckYuv(Download(output), 63, 102, 240);
+  auto direct = converter.Allocate(uploaded, image.width(), image.height());
+  CHECK(direct->pts == uploaded->pts);
+  mw::image::CpuStream cpu;
+  REQUIRE_THROWS_AS(converter.ToImage(uploaded, cpu), std::invalid_argument);
+  REQUIRE_THROWS_AS(
+      converter.ToFrame(mw::image::WrapMat(cv::Mat(2, 2, CV_8UC3)), uploaded,
+                        stream),
+      std::invalid_argument);
 }
 
 }  // namespace

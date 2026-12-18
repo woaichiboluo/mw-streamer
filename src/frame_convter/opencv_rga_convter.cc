@@ -22,6 +22,7 @@ extern "C" {
 }
 
 #include "frame_convter/hw_frame_pool.h"
+#include "mw/image/opencv.h"
 
 namespace mw::frame_convter {
 namespace {
@@ -473,6 +474,12 @@ ffmpeg::Frame OpencvRgaConvter::ToFrame(const cv::UMat& image,
   Convert(*output.get(), AV_PIX_FMT_NV12, Lease::From(prepared.u).surface,
           false);
   return output;
+}
+
+image::Image OpencvRgaConvter::AllocateImage(int width, int height) {
+  CheckSize(width, height);
+  impl_->CheckContext();
+  return image::WrapUMat(impl_->Acquire(width, height));
 }
 
 }  // namespace mw::frame_convter

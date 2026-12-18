@@ -1,4 +1,4 @@
-add_executable(mw_frame_convter_tests opencv_cpu_convter_test.cc)
+add_executable(mw_frame_convter_tests opencv_cpu_convter_test.cc image_test.cc)
 target_link_libraries(mw_frame_convter_tests PRIVATE
     mw::frame_convter Catch2::Catch2WithMain)
 if(MW_CONVTER_ENABLE_GPUMAT AND MW_ENABLE_CUDA)

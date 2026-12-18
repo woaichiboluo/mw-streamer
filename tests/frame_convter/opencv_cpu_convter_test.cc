@@ -14,6 +14,8 @@ extern "C" {
 #include <libavutil/dict.h>
 }
 
+#include "mw/image/opencv.h"
+
 namespace {
 
 using mw::frame_convter::OpencvCpuConvter;
@@ -374,6 +376,32 @@ TEST_CASE("CPU frame conversion rejects invalid inputs and missing color data",
     REQUIRE_THROWS_AS(OpencvCpuConvter::Convert(valid, reference),
                       std::invalid_argument);
   }
+}
+
+TEST_CASE(
+    "CPU image converter preserves frame properties and rejects unrelated "
+    "streams",
+    "[image-convter]") {
+  OpencvCpuConvter cpu;
+  mw::frame_convter::ImageConvter& converter = cpu;
+  mw::image::CpuStream stream;
+  const auto source = Gray(AVCOL_RANGE_MPEG, 100);
+  auto direct = converter.Allocate(source, 12, 6);
+  CHECK(direct->width == 12);
+  CHECK(direct->pts == source->pts);
+  auto input = converter.ToImage(source, stream);
+  REQUIRE(input.backend() == converter.backend());
+  auto target = converter.AllocateImage(12, 6);
+  auto native = AsMat(target);
+  AsMat(input.Roi({0, 0, 12, 6})).copyTo(native);
+  auto result = converter.ToFrame(target, source, stream);
+  stream.Wait();
+  CHECK(result->width == 12);
+  CHECK(result->pts == source->pts);
+  CHECK(std::abs(result->data[0][0] - 100) <= 2);
+  REQUIRE_THROWS_AS(converter.ToFrame({}, source, stream),
+                    std::invalid_argument);
+  REQUIRE_THROWS_AS(converter.AllocateImage(0, 6), std::invalid_argument);
 }
 
 }  // namespace

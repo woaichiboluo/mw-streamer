@@ -5,7 +5,7 @@
 #include <opencv2/core/mat.hpp>
 
 #include "mw/export.h"
-#include "mw/streamer/ffmpeg/frame.h"
+#include "mw/frame_convter/image_convter.h"
 #include "mw/streamer/ffmpeg/hw_device_context.h"
 
 namespace mw::frame_convter {
@@ -15,10 +15,22 @@ namespace mw::frame_convter {
 // Inputs must be ready and not mapped for CPU access during the call.
 // Release getMat() views before GPU use. The OpenCL runtime and this library
 // must outlive outstanding images. RGA uses its native chroma sampling.
-class MW_FRAME_CONVTER_API OpencvRgaConvter final {
+class MW_FRAME_CONVTER_API OpencvRgaConvter final : public ImageConvter {
  public:
+  image::ImageBackend backend() const noexcept override {
+    return image::ImageBackend::kUMat;
+  }
+  streamer::ffmpeg::Frame Allocate(const streamer::ffmpeg::Frame& reference,
+                                   int width, int height) override;
+  image::Image AllocateImage(int width, int height) override;
+  image::Image ToImage(const streamer::ffmpeg::Frame& source,
+                       image::Stream& stream) override;
+  streamer::ffmpeg::Frame ToFrame(const image::Image& pixels,
+                                  const streamer::ffmpeg::Frame& reference,
+                                  image::Stream& stream) override;
+
   explicit OpencvRgaConvter(const streamer::ffmpeg::HwDeviceContext& device);
-  ~OpencvRgaConvter();
+  ~OpencvRgaConvter() override;
 
   OpencvRgaConvter(const OpencvRgaConvter&) = delete;
   OpencvRgaConvter& operator=(const OpencvRgaConvter&) = delete;
