@@ -4,7 +4,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <cmath>
 #include <opencv2/core.hpp>
+#include <opencv2/core/ocl.hpp>
 #include <stdexcept>
+#include <vector>
 
 #include "mw/frame_convter/opencv_cpu_convter.h"
 
@@ -20,14 +22,14 @@ namespace {
 using mw::frame_convter::OpencvRgaConvter;
 namespace ffmpeg = mw::streamer::ffmpeg;
 
-ffmpeg::Frame UploadSample(ffmpeg::HwDeviceContext& device) {
+ffmpeg::Frame UploadSample(ffmpeg::HwDeviceContext& device, int luma = 100) {
   ffmpeg::Frame cpu;
   cpu->format = AV_PIX_FMT_NV12;
   cpu->width = 640;
   cpu->height = 480;
   REQUIRE(av_frame_get_buffer(cpu.get(), 64) == 0);
   for (int y = 0; y < cpu->height; ++y) {
-    std::fill_n(cpu->data[0] + y * cpu->linesize[0], cpu->width, 100);
+    std::fill_n(cpu->data[0] + y * cpu->linesize[0], cpu->width, luma);
   }
   for (int y = 0; y < cpu->height / 2; ++y) {
     auto* uv = cpu->data[1] + y * cpu->linesize[1];
@@ -87,6 +89,78 @@ TEST_CASE("RGA retains BGR pixels in a UMat ROI after releasing its parent",
   CheckSample(roi);
 }
 
+TEST_CASE("RGA recycles imports only after the last image and CPU view",
+          "[frame_convter][rga]") {
+  ffmpeg::HwDeviceContext device(ffmpeg::HwDeviceType::kRkmpp);
+  OpencvRgaConvter converter(device);
+  const auto source = UploadSample(device);
+  const auto bright = UploadSample(device, 180);
+  auto image = converter.ToMat(source);
+  auto* handle = image.handle(cv::ACCESS_READ);
+  REQUIRE(handle != nullptr);
+  auto roi = image(cv::Rect(1, 1, 64, 32));
+  image.release();
+  auto other = converter.ToMat(bright);
+  REQUIRE(other.handle(cv::ACCESS_READ) != handle);
+  auto mapped = roi.getMat(cv::ACCESS_READ);
+  roi.release();
+  auto third = converter.ToMat(bright);
+  REQUIRE(third.handle(cv::ACCESS_READ) != handle);
+  CHECK(std::abs(mapped.at<cv::Vec3b>(0, 0)[1] - 72) <= 4);
+  mapped.release();
+  auto reused = converter.ToMat(bright);
+  REQUIRE(reused.handle(cv::ACCESS_READ) == handle);
+  CHECK(reused.getMat(cv::ACCESS_READ).at<cv::Vec3b>(0, 0)[1] > 150);
+}
+
+TEST_CASE("RGA leaves retained frames intact beyond cache capacity",
+          "[frame_convter][rga]") {
+  ffmpeg::HwDeviceContext device(ffmpeg::HwDeviceType::kRkmpp);
+  const auto source = UploadSample(device);
+  std::vector<cv::UMat> pending;
+  {
+    OpencvRgaConvter converter(device);
+    for (int i = 0; i < 6; ++i) {
+      auto image = converter.ToMat(source);
+      for (const auto& prior : pending)
+        REQUIRE(prior.handle(cv::ACCESS_READ) != image.handle(cv::ACCESS_READ));
+      pending.push_back(image);
+    }
+    converter.ToMat(source).setTo(cv::Scalar::all(0));
+  }
+  for (const auto& image : pending) CheckSample(image);
+}
+
+TEST_CASE("OpenCL reads see alternating RGA frames after reuse",
+          "[frame_convter][rga]") {
+  ffmpeg::HwDeviceContext device(ffmpeg::HwDeviceType::kRkmpp);
+  OpencvRgaConvter converter(device);
+  const auto source = UploadSample(device);
+  const auto bright = UploadSample(device, 180);
+  const cv::ocl::ProgramSource program(R"CLC(
+    __kernel void sample_bgr(__global const uchar* src, __global uchar* dst) {
+      dst[0]=src[1];
+    }
+  )CLC");
+  std::vector<cv::UMat> results;
+  for (int i = 0; i < 12; ++i) {
+    auto image = converter.ToMat(i % 2 ? bright : source);
+    results.emplace_back(1, 1, CV_8UC1);
+    cv::ocl::Kernel kernel("sample_bgr", program);
+    REQUIRE_FALSE(kernel.empty());
+    size_t size[] = {1};
+    REQUIRE(kernel
+                .args(cv::ocl::KernelArg::PtrReadOnly(image),
+                      cv::ocl::KernelArg::PtrWriteOnly(results.back()))
+                .run(1, size, size, false));
+  }
+  cv::ocl::finish();
+  for (std::size_t i = 0; i < results.size(); ++i) {
+    int value = results[i].getMat(cv::ACCESS_READ).at<unsigned char>(0, 0);
+    CHECK(std::abs(value - (i % 2 ? 165 : 72)) <= 5);
+  }
+}
+
 TEST_CASE("RGA converts edited native BGR storage back to NV12",
           "[frame_convter][rga]") {
   ffmpeg::HwDeviceContext device(ffmpeg::HwDeviceType::kRkmpp);
@@ -131,7 +205,7 @@ TEST_CASE("RGA accepts independent BGR UMat storage and pitched ROIs",
   }
   SECTION("independent OpenCL ROI") {
     cv::UMat storage(480, 640, CV_8UC3, cv::Scalar::all(0));
-    image = storage(cv::Rect(13, 23, 320, 240));
+    image = storage(cv::Rect(13, 23, 328, 240));
     image.setTo(cv::Scalar(30, 72, 209));
   }
   SECTION("RGA ROI") {
@@ -140,12 +214,13 @@ TEST_CASE("RGA accepts independent BGR UMat storage and pitched ROIs",
     original(cv::Rect(0, 0, 640, 22)).setTo(cv::Scalar::all(0));
   }
   const auto result = converter.ToFrame(image, source);
-  REQUIRE(result->width == 320);
+  REQUIRE(result->width == image.cols);
   REQUIRE(result->height == 240);
   auto round_trip = converter.ToMat(result);
   CheckSample(round_trip);
   const auto cpu = mw::frame_convter::OpencvCpuConvter::ToMat(round_trip);
   CHECK(std::abs(cpu.at<cv::Vec3b>(0, 0)[2] - 209) <= 5);
+  CHECK(std::abs(cpu.at<cv::Vec3b>(239, image.cols - 1)[2] - 209) <= 5);
 }
 
 TEST_CASE("RGA shared images retain mapped storage beyond converter lifetime",

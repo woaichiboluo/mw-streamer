@@ -6,9 +6,12 @@
 #include <libdrm/drm_fourcc.h>
 #include <rga.h>
 
+#include <array>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <im2d.hpp>
+#include <mutex>
 #include <opencv2/core/ocl.hpp>
 #include <stdexcept>
 #include <string>
@@ -141,13 +144,14 @@ class Surface final {
   rga_buffer_handle_t handle_;
 };
 
-void Convert(const AVFrame& source, AVFrame& target, AVPixelFormat format,
+void Convert(const AVFrame& yuv, AVPixelFormat format, const Surface& bgr,
              bool to_bgr) {
-  const int mode = ColorMode(to_bgr ? source : target, to_bgr);
-  Surface input(source, to_bgr ? format : AV_PIX_FMT_BGR24);
-  Surface output(target, to_bgr ? AV_PIX_FMT_BGR24 : format);
-  auto status = imcvtcolor_t(input.buffer, output.buffer, input.buffer.format,
-                             output.buffer.format, mode, 1);
+  const int mode = ColorMode(yuv, to_bgr);
+  Surface surface(yuv, format);
+  const auto& input = to_bgr ? surface.buffer : bgr.buffer;
+  const auto& output = to_bgr ? bgr.buffer : surface.buffer;
+  auto status =
+      imcvtcolor_t(input, output, input.format, output.format, mode, 1);
   if (status != IM_STATUS_SUCCESS) {
     throw std::runtime_error(std::string("RGA conversion failed: ") +
                              imStrError_t(status));
@@ -164,9 +168,13 @@ void FinishQueue() {
 }
 
 struct Lease {
-  explicit Lease(ffmpeg::Frame pixels) : frame(std::move(pixels)) {}
+  explicit Lease(ffmpeg::Frame pixels)
+      : frame(std::move(pixels)), surface(*frame.get(), AV_PIX_FMT_BGR24) {}
   ffmpeg::Frame frame;
+  Surface surface;
   ffmpeg::Frame mapped;
+  cv::ocl::Queue queue;
+  std::atomic<bool> available{true};
 
   static void CL_CALLBACK Release(cl_mem, void* opaque) noexcept {
     delete static_cast<Lease*>(opaque);
@@ -210,6 +218,10 @@ class DmaAllocator final : public cv::MatAllocator {
   }
   void deallocate(cv::UMatData* data) const override {
     if (data->refcount) return;
+    // The last UMat (including ROIs) and all getMat() views are gone.
+    // The OpenCV header still holds its own cl_mem reference until
+    // deallocation.
+    Lease::From(data).available.store(true, std::memory_order_release);
     data->currAllocator = data->prevAllocator;
     data->prevAllocator = nullptr;
     data->userdata = nullptr;
@@ -259,16 +271,23 @@ void CopyBgr(const cv::UMat& src, cv::UMat& dst) {
   const cv::ocl::ProgramSource program(R"CLC(
     __kernel void copy_bgr(__global const uchar* src, int pitch, int offset,
                            __global uchar* dst, int stride, int start, int rows, int cols) {
-      size_t x = get_global_id(0), y = get_global_id(1);
-      if (x < 3 * cols && y < rows)
-        dst[start + y * stride + x] = src[offset + y * pitch + x];
+      size_t x = get_global_id(0) * 16, y = get_global_id(1);
+      size_t bytes = (size_t)cols * 3;
+      if (x >= bytes || y >= rows) return;
+      src += offset + y * pitch + x;
+      dst += start + y * stride + x;
+      if (x + 16 <= bytes) {
+        vstore16(vload16(0, src), 0, dst);
+      } else {
+        for (size_t i = 0; i < bytes - x; ++i) dst[i] = src[i];
+      }
     }
   )CLC");
   cv::String log;
   cv::ocl::Kernel kernel("copy_bgr", program, "", &log);
   if (kernel.empty())
     throw std::runtime_error("OpenCL BGR copy build failed: " + log);
-  size_t dims[] = {static_cast<size_t>(src.cols) * 3,
+  size_t dims[] = {(static_cast<size_t>(src.cols) * 3 + 15) / 16,
                    static_cast<size_t>(src.rows)};
   if (!kernel
            .args(cv::ocl::KernelArg::ReadOnlyNoSize(src),
@@ -312,26 +331,83 @@ struct OpencvRgaConvter::Impl {
     }
   }
 
-  cv::UMat Share(ffmpeg::Frame frame) {
+  // Each cached cl_mem owns its Lease through the OpenCL destructor
+  // callback. A fresh OpenCV header retains the same cl_mem per checkout.
+  struct Buffer {
+    std::unique_ptr<_cl_mem, decltype(&clReleaseMemObject)> memory{
+        nullptr, clReleaseMemObject};
+    Lease* lease = nullptr;
+  };
+
+  Buffer Import(int width, int height) {
+    auto frame = bgr.Get(device.get(), AV_PIX_FMT_BGR24, width, height);
     auto& drm = *reinterpret_cast<AVDRMFrameDescriptor*>(frame->data[0]);
     const cl_import_properties_arm props[] = {CL_IMPORT_TYPE_ARM,
                                               CL_IMPORT_TYPE_DMA_BUF_ARM, 0};
     cl_int status = CL_SUCCESS;
-    const std::unique_ptr<_cl_mem, decltype(&clReleaseMemObject)> buffer(
-        import(static_cast<cl_context>(context.ptr()), CL_MEM_READ_WRITE, props,
-               &drm.objects[0].fd, CL_IMPORT_MEMORY_WHOLE_ALLOCATION_ARM,
-               &status),
-        clReleaseMemObject);
+    Buffer buffer;
+    buffer.memory.reset(import(static_cast<cl_context>(context.ptr()),
+                               CL_MEM_READ_WRITE, props, &drm.objects[0].fd,
+                               CL_IMPORT_MEMORY_WHOLE_ALLOCATION_ARM, &status));
     CheckCl(status, "clImportMemoryARM");
+    auto lease = std::make_unique<Lease>(std::move(frame));
+    CheckCl(clSetMemObjectDestructorCallback(buffer.memory.get(),
+                                             Lease::Release, lease.get()),
+            "clSetMemObjectDestructorCallback");
+    buffer.lease = lease.release();
+    return buffer;
+  }
+
+  cv::UMat Acquire(int width, int height) {
+    auto image = Checkout(width, height);
+    auto& lease = Lease::From(image.u);
+    // A submitted kernel can outlive the last header. Wait outside the pool
+    // lock so other callers can keep using independent surfaces.
+    if (lease.queue.ptr()) {
+      CheckCl(clFinish(static_cast<cl_command_queue>(lease.queue.ptr())),
+              "clFinish");
+    }
+    lease.queue = cv::ocl::Queue::getDefault();
+    return image;
+  }
+
+  cv::UMat Checkout(int width, int height) {
+    std::unique_lock<std::mutex> lock(mutex);
+    Buffer* idle = nullptr;
+    for (auto& slot : buffers) {
+      if (!slot.memory) {
+        idle = &slot;
+        continue;
+      }
+      auto& lease = *slot.lease;
+      if (!lease.available.load(std::memory_order_acquire)) continue;
+      if (lease.frame->width == width && lease.frame->height == height) {
+        return Wrap(slot);
+      }
+      if (!idle) idle = &slot;
+    }
+    // Never overwrite an outstanding image or pin an unbounded number of
+    // DMA-BUFs when callers retain a long history.
+    if (!idle) {
+      lock.unlock();
+      return Wrap(Import(width, height));
+    }
+    *idle = Import(width, height);
+    return Wrap(*idle);
+  }
+
+  cv::UMat Wrap(const Buffer& buffer) {
+    auto& lease = *buffer.lease;
+    const auto& frame = lease.frame;
+    const auto& drm =
+        *reinterpret_cast<const AVDRMFrameDescriptor*>(frame->data[0]);
     cv::UMat image;
     cv::ocl::convertFromBuffer(
-        buffer.get(), static_cast<std::size_t>(drm.layers[0].planes[0].pitch),
-        frame->height, frame->width, CV_8UC3, image);
-    auto lease = std::make_unique<Lease>(std::move(frame));
-    CheckCl(clSetMemObjectDestructorCallback(buffer.get(), Lease::Release,
-                                             lease.get()),
-            "clSetMemObjectDestructorCallback");
-    image.u->userdata = lease.release();
+        buffer.memory.get(),
+        static_cast<std::size_t>(drm.layers[0].planes[0].pitch), frame->height,
+        frame->width, CV_8UC3, image);
+    lease.available.store(false, std::memory_order_relaxed);
+    image.u->userdata = &lease;
     image.u->prevAllocator = image.u->currAllocator;
     image.u->currAllocator = &kDmaAllocator;
     return image;
@@ -342,6 +418,8 @@ struct OpencvRgaConvter::Impl {
   decltype(&clImportMemoryARM) import = nullptr;
   internal::FramePool bgr{AV_PIX_FMT_DRM_PRIME};
   internal::FramePool yuv{AV_PIX_FMT_DRM_PRIME};
+  std::mutex mutex;
+  std::array<Buffer, 3> buffers;
 };
 
 OpencvRgaConvter::OpencvRgaConvter(const ffmpeg::HwDeviceContext& device)
@@ -363,10 +441,9 @@ cv::UMat OpencvRgaConvter::ToMat(const ffmpeg::Frame& frame) {
   auto format = SourceFormat(frame);
   CheckSize(frame->width, frame->height);
   impl_->CheckContext();
-  auto bgr = impl_->bgr.Get(impl_->device.get(), AV_PIX_FMT_BGR24, frame->width,
-                            frame->height);
-  Convert(*frame.get(), *bgr.get(), format, true);
-  return impl_->Share(std::move(bgr));
+  auto image = impl_->Acquire(frame->width, frame->height);
+  Convert(*frame.get(), format, Lease::From(image.u).surface, true);
+  return image;
 }
 
 ffmpeg::Frame OpencvRgaConvter::ToFrame(const cv::UMat& image,
@@ -390,11 +467,10 @@ ffmpeg::Frame OpencvRgaConvter::ToFrame(const cv::UMat& image,
     FinishQueue();
     prepared = image;
   } else {
-    prepared = impl_->Share(impl_->bgr.Get(
-        impl_->device.get(), AV_PIX_FMT_BGR24, image.cols, image.rows));
+    prepared = impl_->Acquire(image.cols, image.rows);
     CopyBgr(image, prepared);
   }
-  Convert(*Lease::From(prepared.u).frame.get(), *output.get(), AV_PIX_FMT_NV12,
+  Convert(*output.get(), AV_PIX_FMT_NV12, Lease::From(prepared.u).surface,
           false);
   return output;
 }

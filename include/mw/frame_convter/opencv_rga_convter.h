@@ -25,6 +25,9 @@ class MW_FRAME_CONVTER_API OpencvRgaConvter final {
 
   // NV12 or compact NV15 to BGR CV_8UC3. The imported buffer, including
   // shallow copies and ROIs, retains the backing frame independently.
+  // The converter reuses idle BGR imports. A borrowed OpenCL handle is valid
+  // only while its UMat is retained. Finish work on other queues before
+  // releasing the last view. The producing queue is drained before reuse.
   // Supports SDR BT.601 limited/full and BT.709 limited (default matrix).
   cv::UMat ToMat(const streamer::ffmpeg::Frame& frame);
 
