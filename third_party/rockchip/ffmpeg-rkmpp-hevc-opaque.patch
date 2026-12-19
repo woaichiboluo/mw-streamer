@@ -44,7 +44,7 @@
      if ((ret = ff_decode_frame_props(avctx, frame)) < 0)
          return ret;
 
-+    if (avctx->codec_id == AV_CODEC_ID_HEVC &&
++    if ((avctx->codec_id == AV_CODEC_ID_HEVC || avctx->codec_id == AV_CODEC_ID_H264) &&
 +        (avctx->flags & AV_CODEC_FLAG_COPY_OPAQUE) && mpp_frame_has_meta(mpp_frame)) {
 +        RK_S64 id = 0;
 +        if (mpp_meta_get_s64(mpp_frame_get_meta(mpp_frame), KEY_DEC_PACKET_ID, &id) == MPP_OK && id > 0) {
@@ -75,7 +75,7 @@
          }
          mpp_packet_set_pts(mpp_pkt, mpp_pkt_pts);
 
-+        if (avctx->codec_id == AV_CODEC_ID_HEVC &&
++        if ((avctx->codec_id == AV_CODEC_ID_HEVC || avctx->codec_id == AV_CODEC_ID_H264) &&
 +            (avctx->flags & AV_CODEC_FLAG_COPY_OPAQUE) &&
 +            (pkt->opaque_ref || pkt->opaque)) {
 +            id = r->packet_id + 1;

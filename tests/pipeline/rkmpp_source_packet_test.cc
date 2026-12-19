@@ -37,10 +37,14 @@ void CheckPacket(const ffmpeg::Packet& packet, const OriginalPacket& original) {
                       original.bytes.size()) == 0);
 }
 
-TEST_CASE("RKMPP retains HEVC source packets across B-frame reordering and EOF",
-          "[pipeline][integration][rkmpp][source-packet]") {
+TEST_CASE(
+    "RKMPP retains H.264 and HEVC source packets across B-frame reordering and "
+    "EOF",
+    "[pipeline][integration][rkmpp][source-packet]") {
   const bool duplicate_pts = GENERATE(false, true);
-  CAPTURE(duplicate_pts);
+  const bool h264 = GENERATE(false, true);
+  const std::size_t frame_count = h264 ? 24 : 20;
+  CAPTURE(h264, duplicate_pts);
   mw::streamer::InitConfig init;
   init.enable_cpu_affinity = false;
   const std::unique_ptr<mw::streamer::MwStreamerContext,
@@ -50,15 +54,16 @@ TEST_CASE("RKMPP retains HEVC source packets across B-frame reordering and EOF",
   std::optional<ffmpeg::Frame> last;
   {
     mw::streamer::AvInput input;
-    input.Open(MW_STREAMER_TEST_DATA_DIR "/h265_cuda.mp4");
+    input.Open(h264 ? MW_STREAMER_TEST_DATA_DIR "/h264_cuda_dpb.mp4"
+                    : MW_STREAMER_TEST_DATA_DIR "/h265_cuda.mp4");
     const auto info = input.info();
     REQUIRE(info.video_stream_index == 0);
     const ffmpeg::HwDeviceContext device(ffmpeg::HwDeviceType::kRkmpp);
     mw::streamer::AvDecoderConfig config;
-    config.decoder_name = "hevc_rkmpp";
+    config.decoder_name = h264 ? "h264_rkmpp" : "hevc_rkmpp";
     config.retain_source_packet = true;
-    // Queue the entire 20-packet fixture and EOF before reading any frames.
-    config.packet_capacity = 21;
+    // Queue the entire fixture and EOF before reading any frames.
+    config.packet_capacity = frame_count + 1;
     mw::streamer::AvDecoder decoder(info.streams.at(0), device, config);
     bool reordered = false;
     for (;;) {
@@ -85,7 +90,7 @@ TEST_CASE("RKMPP retains HEVC source packets across B-frame reordering and EOF",
       REQUIRE(decoder.TryPushPacket(packet));
     }
     REQUIRE(reordered);
-    REQUIRE(originals.size() == 20);
+    REQUIRE(originals.size() == frame_count);
     REQUIRE(decoder.PushEof());
 
     // The map visits presentation order, independently of packet decode order.
