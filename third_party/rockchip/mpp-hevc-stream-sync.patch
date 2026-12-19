@@ -1,0 +1,9 @@
+--- a/mpp/hal/rkdec/h265d/hal_h265d_vdpu34x.c
++++ b/mpp/hal/rkdec/h265d/hal_h265d_vdpu34x.c
+@@ -1146,4 +1146,6 @@
+                       reg_ctx->rcb_buf[syn->dec.reg_index] : reg_ctx->rcb_buf[0],
+                       (VdpuRcbInfo*)reg_ctx->rcb_info);
+     vdpu34x_setup_statistic(&hw_regs->common, &hw_regs->statistic);
++    /* Flush the stream padding written above before the decoder reads it. */
++    mpp_buffer_sync_partial_end(streambuf, 0, hw_regs->common.reg016_str_len);
+     mpp_buffer_sync_end(reg_ctx->bufs);
