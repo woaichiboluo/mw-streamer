@@ -23,7 +23,7 @@ if(NOT MW_TEST_FRAME_CONVTER OR NOT MW_CONVTER_ENABLE_GPUMAT)
     list(REMOVE_ITEM public_headers frame_convter/opencv_cuda_convter.h)
 endif()
 if(NOT MW_TEST_FRAME_CONVTER OR NOT MW_CONVTER_ENABLE_UMAT OR NOT MW_ENABLE_RKMPP)
-    list(REMOVE_ITEM public_headers frame_convter/opencv_rga_convter.h)
+    list(REMOVE_ITEM public_headers frame_convter/rockchip_convter.h)
 endif()
 file(GLOB_RECURSE installed_headers RELATIVE "${relocated}/${MW_INSTALL_INCLUDEDIR}/mw"
     "${relocated}/${MW_INSTALL_INCLUDEDIR}/mw/*.h")

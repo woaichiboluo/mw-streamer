@@ -1,12 +1,65 @@
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <variant>
 
 #include "mw/image/opencv.h"
+#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+#include <libdrm/drm_fourcc.h>
+
+#include "image/native_frame.h"
+extern "C" {
+#include <libavutil/hwcontext_drm.h>
+}
+#endif
 
 namespace mw::image {
 namespace {
+#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+struct FrameView {
+  std::shared_ptr<const streamer::ffmpeg::Frame> frame;
+  int x, y, cols, rows;
+  std::size_t step;
+
+  FrameView(const streamer::ffmpeg::Frame& source, ImageRect roi)
+      : frame(std::make_shared<const streamer::ffmpeg::Frame>(source)),
+        x(roi.x),
+        y(roi.y),
+        cols(roi.width),
+        rows(roi.height),
+        step(static_cast<std::size_t>(
+            reinterpret_cast<const AVDRMFrameDescriptor*>(source->data[0])
+                ->layers[0]
+                .planes[0]
+                .pitch)) {}
+  FrameView operator()(cv::Rect roi) const {
+    auto view = *this;
+    view.x += roi.x;
+    view.y += roi.y;
+    view.cols = roi.width;
+    view.rows = roi.height;
+    return view;
+  }
+  FrameView clone() const {
+    return FrameView(internal::CloneNativeFrame(*frame), {x, y, cols, rows});
+  }
+};
+std::size_t NativeOffset(const FrameView& view) {
+  const auto format =
+      reinterpret_cast<const AVDRMFrameDescriptor*>((*view.frame)->data[0])
+          ->layers[0]
+          .format;
+  const auto x = static_cast<std::size_t>(view.x);
+  return static_cast<std::size_t>(view.y) * view.step +
+         (format == DRM_FORMAT_NV12   ? x
+          : format == DRM_FORMAT_P010 ? x * 2
+                                      : x * 5 / 4);
+}
+#endif
 using Native = std::variant<
+#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+    FrameView,
+#endif
 #if MW_CONVTER_ENABLE_UMAT
     cv::UMat,
 #endif
@@ -46,6 +99,12 @@ struct Image::Storage {
 };
 
 struct ImageAccess {
+#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+  static const FrameView* View(const Image& image) noexcept {
+    return image.storage_ ? std::get_if<FrameView>(&image.storage_->native)
+                          : nullptr;
+  }
+#endif
   template <class T>
   static Image Wrap(const T& mat, ImageBackend backend) {
     Image result;
@@ -62,6 +121,29 @@ struct ImageAccess {
     throw std::invalid_argument("Empty image or incompatible backend");
   }
 };
+
+#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+bool IsNativeFrame(const Image& image) noexcept {
+  return ImageAccess::View(image) != nullptr;
+}
+const streamer::ffmpeg::Frame& AsNativeFrame(const Image& image) {
+  const auto* view = ImageAccess::View(image);
+  if (!view) throw std::invalid_argument("Expected a native hardware frame");
+  return *view->frame;
+}
+ImageRect NativeFrameRoi(const Image& image) {
+  const auto* view = ImageAccess::View(image);
+  if (!view) throw std::invalid_argument("Expected a native hardware frame");
+  return {view->x, view->y, view->cols, view->rows};
+}
+Image internal::WrapNativeFrame(const streamer::ffmpeg::Frame& frame) {
+  return ImageAccess::Wrap(
+      FrameView(frame, {0, 0, frame->width, frame->height}),
+      ImageBackend::kUMat);
+}
+#else
+bool IsNativeFrame(const Image&) noexcept { return false; }
+#endif
 
 Image WrapMat(const cv::Mat& mat) {
   if (mat.empty()) return {};
@@ -152,8 +234,15 @@ ImageBackend Image::backend() const {
 ImageType Image::type() const {
   if (empty()) throw std::logic_error("Empty image has no type");
   return std::visit(
-      [](const auto& mat) {
-        return ImageType{static_cast<ImageDepth>(mat.depth()), mat.channels()};
+      [](const auto& mat) -> ImageType {
+#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+        if constexpr (std::is_same_v<std::decay_t<decltype(mat)>, FrameView>)
+          throw std::logic_error(
+              "Native hardware frames have no packed ImageType");
+        else
+#endif
+          return ImageType{static_cast<ImageDepth>(mat.depth()),
+                           mat.channels()};
       },
       storage_->native);
 }

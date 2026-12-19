@@ -57,18 +57,22 @@ class MW_FRAME_CONVTER_API Image final {
 
   void Release() noexcept { storage_.reset(); }
   Image Roi(ImageRect rect) const;
-  // Deep-copy only the visible pixels using the source backend. Empty stays
-  // empty. Cloning an RGA-imported UMat may map its DMA-BUF for CPU access.
+  // Deep-copy the pixels using the source backend. Empty stays
+  // empty. DMA-BUFs may be mapped for CPU access. Native views retain
+  // chroma alignment by cloning both full planes and preserving the ROI.
   Image Clone() const;
 
   bool empty() const noexcept { return !storage_; }
   ImageSize size() const noexcept;
   int width() const noexcept { return size().width; }
   int height() const noexcept { return size().height; }
+  // Native frames use luma bytes. For packed NV15 use NativeFrameRoi
+  // for exact pixel coordinates.
   std::size_t stride() const noexcept;
   std::size_t offset() const noexcept;
   // An empty image has no backend or type. These queries throw logic_error.
   ImageBackend backend() const;
+  // Native multi-plane frames have no single ImageType and throw logic_error.
   ImageType type() const;
 
  private:
@@ -76,6 +80,9 @@ class MW_FRAME_CONVTER_API Image final {
   struct Storage;
   std::shared_ptr<const Storage> storage_;
 };
+
+// Native hardware frames are read-only and cannot be reused as Mat storage.
+MW_FRAME_CONVTER_API bool IsNativeFrame(const Image& image) noexcept;
 
 // Compile-time choice of storage, independent of other callers. Create
 // reuses matching storage (including a shared ROI) without detaching it.
@@ -92,8 +99,9 @@ struct ImageAllocator {
       "Image backend is not enabled");
   static Image Allocate(ImageSize size, ImageType type);
   static void Create(Image& image, ImageSize size, ImageType type) {
-    if (!image.empty() && image.backend() == Backend && image.type() == type &&
-        image.width() == size.width && image.height() == size.height)
+    if (!image.empty() && image.backend() == Backend && !IsNativeFrame(image) &&
+        image.type() == type && image.width() == size.width &&
+        image.height() == size.height)
       return;
     image = Allocate(size, type);
   }

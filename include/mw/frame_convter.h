@@ -11,7 +11,7 @@
 #include "mw/frame_convter/opencv_cuda_convter.h"
 #endif
 #if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
-#include "mw/frame_convter/opencv_rga_convter.h"
+#include "mw/frame_convter/rockchip_convter.h"
 #endif
 
 #endif  // MW_FRAME_CONVTER_H_

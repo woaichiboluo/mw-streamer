@@ -11,7 +11,8 @@
 #include "mw/frame_convter/opencv_cuda_convter.h"
 #endif
 #if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
-#include "mw/frame_convter/opencv_rga_convter.h"
+#include "image/native_frame.h"
+#include "mw/frame_convter/rockchip_convter.h"
 #endif
 
 #if MW_CONVTER_ENABLE_UMAT
@@ -105,17 +106,31 @@ void CheckQueue(const ImageConvter& converter, Stream& stream,
         "OpenCL stream must match the current OpenCV queue");
 }
 }  // namespace
-Frame OpencvRgaConvter::Allocate(const Frame& reference, int width,
-                                 int height) {
+Frame RockchipConvter::Allocate(const Frame& reference, int width, int height) {
   return allocate(reference, width, height);
 }
-Image OpencvRgaConvter::ToImage(const Frame& source, Stream& stream) {
+Image RockchipConvter::ToBgrImage(const Frame& source, Stream& stream) {
   CheckQueue(*this, stream);
   return image::WrapUMat(ToMat(source));
 }
-Frame OpencvRgaConvter::ToFrame(const Image& pixels, const Frame& reference,
-                                Stream& stream) {
+Frame RockchipConvter::ToFrame(const Image& pixels, const Frame& reference,
+                               Stream& stream) {
   CheckQueue(*this, stream, &pixels);
+  if (IsNativeFrame(pixels)) {
+    const auto& source = AsNativeFrame(pixels);
+    if (pixels.width() != source->width || pixels.height() != source->height)
+      throw std::invalid_argument(
+          "A native ROI cannot be passed through as a whole frame");
+    if (!reference.get() || !reference->hw_frames_ctx ||
+        reference->format != source->format ||
+        reinterpret_cast<const AVHWFramesContext*>(
+            reference->hw_frames_ctx->data)
+                ->sw_format != reinterpret_cast<const AVHWFramesContext*>(
+                                   source->hw_frames_ctx->data)
+                                   ->sw_format)
+      throw std::invalid_argument("Native frame format mismatch");
+    return source.Ref();
+  }
   return ToFrame(AsUMat(pixels), reference);
 }
 #endif

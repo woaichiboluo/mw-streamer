@@ -36,7 +36,7 @@ int main() {
   const auto umat = OpencvCpuConvter::ToUMat(frame);
   if (OpencvCpuConvter::ToFrame(umat, reference)->pts != 42) return 1;
 #if MW_ENABLE_RKMPP
-  auto volatile to_mat = &mw::frame_convter::OpencvRgaConvter::ToMat;
+  auto volatile to_mat = &mw::frame_convter::RockchipConvter::ToMat;
   if (to_mat == nullptr) return 1;
 #endif
 #endif
