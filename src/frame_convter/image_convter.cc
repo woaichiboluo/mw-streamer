@@ -106,9 +106,6 @@ void CheckQueue(const ImageConvter& converter, Stream& stream,
         "OpenCL stream must match the current OpenCV queue");
 }
 }  // namespace
-Frame RockchipConvter::Allocate(const Frame& reference, int width, int height) {
-  return allocate(reference, width, height);
-}
 Image RockchipConvter::ToBgrImage(const Frame& source, Stream& stream) {
   CheckQueue(*this, stream);
   return image::WrapUMat(ToMat(source));

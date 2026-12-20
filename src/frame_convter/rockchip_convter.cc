@@ -419,6 +419,7 @@ struct RockchipConvter::Impl {
     return image;
   }
 
+  RenderTarget target = RenderTarget::kSource;
   ffmpeg::HwDeviceContext device;
   cv::ocl::Context context;
   decltype(&clImportMemoryARM) import = nullptr;
@@ -430,11 +431,28 @@ struct RockchipConvter::Impl {
 
 RockchipConvter::RockchipConvter(const ffmpeg::HwDeviceContext& device)
     : impl_(std::make_unique<Impl>(device)) {}
+RockchipConvter::RockchipConvter(const ffmpeg::HwDeviceContext& device,
+                                 RenderTarget target)
+    : RockchipConvter(device) {
+  impl_->target = target;
+}
 RockchipConvter::~RockchipConvter() = default;
 
 ffmpeg::Frame RockchipConvter::allocate(const ffmpeg::Frame& reference,
                                         int width, int height) {
-  const auto format = SourceFormat(reference);
+  return AllocateSurface(reference, width, height, RenderTarget::kSource);
+}
+
+ffmpeg::Frame RockchipConvter::Allocate(const ffmpeg::Frame& reference,
+                                        int width, int height) {
+  return AllocateSurface(reference, width, height, impl_->target);
+}
+
+ffmpeg::Frame RockchipConvter::AllocateSurface(const ffmpeg::Frame& reference,
+                                               int width, int height,
+                                               RenderTarget target) {
+  const auto source = SourceFormat(reference);
+  const auto format = target == RenderTarget::kNv12 ? AV_PIX_FMT_NV12 : source;
   CheckSize(width, height);
   // RKMPP pads each compact NV15 row to a multiple of 256 samples,
   // but sizes the allocation using the requested width. Reserve a whole row.

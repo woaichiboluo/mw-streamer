@@ -37,6 +37,11 @@ class MW_FRAME_CONVTER_API RockchipConvter final : public ImageConvter {
                                   const streamer::ffmpeg::Frame& reference,
                                   image::Stream& stream) override;
 
+  // Applies only to Allocate() for direct rendering. ToFrame and allocate
+  // retain the reference format.
+  enum class RenderTarget { kSource, kNv12 };
+  RockchipConvter(const streamer::ffmpeg::HwDeviceContext& device,
+                  RenderTarget target);
   explicit RockchipConvter(const streamer::ffmpeg::HwDeviceContext& device);
   ~RockchipConvter() override;
 
@@ -62,6 +67,9 @@ class MW_FRAME_CONVTER_API RockchipConvter final : public ImageConvter {
                                    int width, int height);
 
  private:
+  streamer::ffmpeg::Frame AllocateSurface(
+      const streamer::ffmpeg::Frame& reference, int width, int height,
+      RenderTarget target);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
