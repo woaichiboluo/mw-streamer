@@ -353,6 +353,9 @@ cv::cuda::GpuMat OpencvCudaConvter::ToMat(const ffmpeg::Frame& frame,
       static_cast<std::size_t>(frame->width) * (color.p010 ? 2U : 1U);
   for (int plane = 0; plane < 2; ++plane) {
     if (frame->linesize[plane] <= 0 ||
+        (color.p010 &&
+         (frame->linesize[plane] % 2 ||
+          reinterpret_cast<std::uintptr_t>(frame->data[plane]) % 2)) ||
         static_cast<std::size_t>(frame->linesize[plane]) < bytes) {
       throw std::invalid_argument("CUDA 帧平面步长无效");
     }
