@@ -303,6 +303,26 @@ TEST_CASE("CUDA reverse conversion owns pixels and inherits reference metadata",
   CheckPixels(converter.ToMat(frame), cv::Vec3b(0, 0, 255), 5);
 }
 
+TEST_CASE("CUDA defaults unspecified color metadata without rewriting it",
+          "[.][frame-convter][cuda]") {
+  const auto format = GENERATE(AV_PIX_FMT_NV12, AV_PIX_FMT_P010LE);
+  auto device = PrimaryDevice();
+  OpencvCudaConvter converter(device, 0);
+  auto software = SoftwareSample(format, AVCOL_SPC_UNSPECIFIED,
+                                 AVCOL_RANGE_UNSPECIFIED, 63, 102, 240);
+  software->chroma_location = AVCHROMA_LOC_UNSPECIFIED;
+  auto frame = converter.CpuFrameToCuda(software);
+  auto image = converter.ToMat(frame);
+  CheckPixels(image, cv::Vec3b(0, 0, 255));
+  auto output = converter.ToFrame(image, frame);
+  CheckYuv(Download(output), 63, 102, 240);
+  for (const auto* value : {frame.get(), output.get()}) {
+    REQUIRE(value->colorspace == AVCOL_SPC_UNSPECIFIED);
+    REQUIRE(value->color_range == AVCOL_RANGE_UNSPECIFIED);
+    REQUIRE(value->chroma_location == AVCHROMA_LOC_UNSPECIFIED);
+  }
+}
+
 TEST_CASE("CUDA reverse conversion uses OpenCV BGR order",
           "[.][frame-convter][cuda]") {
   auto device = PrimaryDevice();
@@ -344,13 +364,13 @@ TEST_CASE(
     REQUIRE_THROWS_AS(converter.ToMat(frame), std::invalid_argument);
     REQUIRE_THROWS_AS(converter.ToFrame(image, frame), std::invalid_argument);
   }
-  SECTION("missing chroma location") {
-    frame->chroma_location = AVCHROMA_LOC_UNSPECIFIED;
+  SECTION("invalid chroma location") {
+    frame->chroma_location = AVCHROMA_LOC_NB;
     REQUIRE_THROWS_AS(converter.ToMat(frame), std::invalid_argument);
     REQUIRE_THROWS_AS(converter.ToFrame(image, frame), std::invalid_argument);
   }
-  SECTION("missing range") {
-    frame->color_range = AVCOL_RANGE_UNSPECIFIED;
+  SECTION("invalid range") {
+    frame->color_range = AVCOL_RANGE_NB;
     REQUIRE_THROWS_AS(converter.ToMat(frame), std::invalid_argument);
     REQUIRE_THROWS_AS(converter.ToFrame(image, frame), std::invalid_argument);
   }
@@ -461,6 +481,12 @@ TEST_CASE("CUDA conversion samples chroma according to native chroma location",
   frame->chroma_location = vertical ? AVCHROMA_LOC_TOP : AVCHROMA_LOC_LEFT;
   cv::Mat first;
   converter.ToMat(frame).download(first);
+  if (!vertical) {
+    frame->chroma_location = AVCHROMA_LOC_UNSPECIFIED;
+    cv::Mat unspecified;
+    converter.ToMat(frame).download(unspecified);
+    REQUIRE(cv::norm(first, unspecified, cv::NORM_INF) == 0);
+  }
   frame->chroma_location = vertical ? AVCHROMA_LOC_BOTTOM : AVCHROMA_LOC_CENTER;
   cv::Mat second;
   converter.ToMat(frame).download(second);

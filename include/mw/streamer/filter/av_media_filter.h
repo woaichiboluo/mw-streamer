@@ -38,6 +38,8 @@ class MW_STREAMER_API AvMediaFilter final {
   // while buffering; no frame is forwarded. After buffering, return a frame
   // on every call. Callbacks own all output timing, including the time base;
   // this component never restores input timestamps on the returned frame.
+  // Video callback inputs use AvDecoder's color defaults, including frames
+  // supplied directly by the caller.
   // CUDA video callbacks run with the input frame's CUDA context current on
   // the calling thread. The previous context is restored on return or throw.
   // Callbacks must restore any context stack changes they make themselves.

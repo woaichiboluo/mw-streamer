@@ -284,6 +284,9 @@ TEST_CASE(
       REQUIRE(result.frame.has_value());
       CHECK(result.frame->get()->format != AV_PIX_FMT_CUDA);
       CHECK(result.frame->get()->hw_frames_ctx == nullptr);
+      REQUIRE(result.frame->get()->color_range == AVCOL_RANGE_MPEG);
+      REQUIRE(result.frame->get()->colorspace == AVCOL_SPC_BT709);
+      REQUIRE(result.frame->get()->chroma_location == AVCHROMA_LOC_LEFT);
       CHECK(Record(*result.frame->get(), result.frame->get()->pts) == frame);
     }
     CHECK(ReadAvailable(decoder).status == AvDecoderReadStatus::kEof);
@@ -377,6 +380,11 @@ TEST_CASE(
             CHECK(result.time_base.num == source.stream.time_base.num);
             CHECK(result.time_base.den == source.stream.time_base.den);
             REQUIRE(result.frame->get()->format == AV_PIX_FMT_CUDA);
+            REQUIRE(result.frame->get()->color_range !=
+                    AVCOL_RANGE_UNSPECIFIED);
+            REQUIRE(result.frame->get()->colorspace != AVCOL_SPC_UNSPECIFIED);
+            REQUIRE(result.frame->get()->chroma_location !=
+                    AVCHROMA_LOC_UNSPECIFIED);
             REQUIRE(result.frame->get()->hw_frames_ctx != nullptr);
             const auto* pool = reinterpret_cast<const AVHWFramesContext*>(
                 result.frame->get()->hw_frames_ctx->data);

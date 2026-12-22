@@ -27,6 +27,7 @@ extern "C" {
 
 #include "mw/log.h"
 #include "mw/streamer/ffmpeg/hw_device_context.h"
+#include "streamer/ffmpeg/video_color.h"
 #include "streamer/performance/latency.h"
 
 namespace mw::streamer {
@@ -350,6 +351,7 @@ class AvMediaFilter::Impl final {
       }
       VideoContextScope context(nullptr);
 #endif
+      if (video) internal::FillVideoColorDefaults(*input.frame->get());
       auto output = callback(*input.frame);
       context.Finish();
       if (latency.enabled()) {

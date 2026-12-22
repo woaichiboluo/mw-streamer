@@ -179,6 +179,38 @@ void CheckTiming(const AvDecoderReadResult& output, std::int64_t pts = 12000,
   REQUIRE((*output.frame)->duration == 128);
 }
 
+TEST_CASE("Video callbacks receive complete YUV color metadata",
+          "[media_filter]") {
+  const auto format =
+      GENERATE(AV_PIX_FMT_NV12, AV_PIX_FMT_P010LE, AV_PIX_FMT_YUVJ420P);
+  const auto range = GENERATE(AVCOL_RANGE_UNSPECIFIED, AVCOL_RANGE_JPEG);
+  const auto location = GENERATE(AVCHROMA_LOC_UNSPECIFIED, AVCHROMA_LOC_CENTER);
+  ffmpeg::Frame frame;
+  frame->format = format;
+  frame->width = frame->height = 8;
+  REQUIRE(av_frame_get_buffer(frame.get(), 0) >= 0);
+  frame->color_range = range;
+  frame->colorspace = AVCOL_SPC_SMPTE170M;
+  frame->chroma_location = location;
+  const auto original = frame.Ref();
+  AvMediaFilter filter{ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCpu)};
+  filter.SetOnVideo([&](const ffmpeg::Frame& input) {
+    const bool full =
+        format == AV_PIX_FMT_YUVJ420P || range == AVCOL_RANGE_JPEG;
+    CHECK(input->color_range == (full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG));
+    CHECK(input->colorspace == AVCOL_SPC_SMPTE170M);
+    CHECK(
+        input->chroma_location ==
+        (location == AVCHROMA_LOC_UNSPECIFIED ? AVCHROMA_LOC_LEFT : location));
+    return input.Ref();
+  });
+  filter.Start();
+  auto result = filter.ProcessVideo(Input(std::move(frame)));
+  CheckTiming(result, 12000, 48000);
+  CHECK(original->color_range == range);
+  CHECK(original->chroma_location == location);
+}
+
 TEST_CASE("Business filters can explicitly copy source timing with new content",
           "[media_filter]") {
   AvMediaFilter filter{ffmpeg::HwDeviceContext(ffmpeg::HwDeviceType::kCpu)};
@@ -793,7 +825,12 @@ TEST_CASE("CUDA business filters retain hardware surfaces and input timing",
   const auto* frame_context = frame->hw_frames_ctx->data;
 
   AvMediaFilter filter(device);
-  filter.SetOnVideo([](const ffmpeg::Frame& input) { return input.Ref(); });
+  filter.SetOnVideo([](const ffmpeg::Frame& input) {
+    CHECK(input->color_range == AVCOL_RANGE_MPEG);
+    CHECK(input->colorspace == AVCOL_SPC_BT709);
+    CHECK(input->chroma_location == AVCHROMA_LOC_LEFT);
+    return input.Ref();
+  });
   filter.Start();
   auto output = filter.ProcessVideo(Input(std::move(frame)));
   CheckTiming(output, 12000, 48000);

@@ -16,6 +16,7 @@
 #include "mw/streamer/platform/thread.h"
 #include "streamer/decoder/video_decoder_setup.h"
 #include "streamer/ffmpeg/source_packet.h"
+#include "streamer/ffmpeg/video_color.h"
 #include "streamer/performance/latency.h"
 
 namespace mw::streamer {
@@ -473,8 +474,10 @@ class AvDecoder::Impl final {
             frame->pts = frame->best_effort_timestamp;
             frame->time_base = stream_.time_base;
             frame.source_generation_ = generation;
-            if (context_.get()->codec_type == AVMEDIA_TYPE_VIDEO)
+            if (context_.get()->codec_type == AVMEDIA_TYPE_VIDEO) {
+              internal::FillVideoColorDefaults(*frame.get());
               frame.source_frame_index_ = video_frame_index++;
+            }
             next_pts = FrameEndPts(frame);
             if (!Emit({AvDecoderReadStatus::kFrame, std::move(frame),
                        stream_.stream_index, stream_.time_base, AV_NOPTS_VALUE,

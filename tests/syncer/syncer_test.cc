@@ -158,6 +158,14 @@ TEST_CASE("Syncer generates a black CPU backup from the video target",
   REQUIRE(first.frame);
   const auto& frame = *first.frame;
   REQUIRE(frame->format == format);
+  if (format == AV_PIX_FMT_RGB24) {
+    CHECK(frame->color_range == AVCOL_RANGE_JPEG);
+    CHECK(frame->colorspace == AVCOL_SPC_RGB);
+  } else {
+    CHECK(frame->color_range == AVCOL_RANGE_MPEG);
+    CHECK(frame->colorspace == AVCOL_SPC_BT709);
+    CHECK(frame->chroma_location == AVCHROMA_LOC_LEFT);
+  }
   REQUIRE(frame->width == 8);
   REQUIRE(frame->height == 8);
   REQUIRE(frame->hw_frames_ctx == nullptr);

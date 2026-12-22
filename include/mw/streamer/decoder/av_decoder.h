@@ -44,6 +44,9 @@ enum class AvDecoderReadStatus { kFrame, kEof, kNull };
 
 struct AvDecoderReadResult {
   AvDecoderReadStatus status = AvDecoderReadStatus::kNull;
+  // Decoded YUV defaults to BT.709, limited range (full for YUVJ) and left
+  // chroma siting for subsampled video. RGB defaults to full range.
+  // Each explicitly signaled field is preserved.
   std::optional<ffmpeg::Frame> frame;
   int stream_index = -1;
   AVRational time_base{0, 1};

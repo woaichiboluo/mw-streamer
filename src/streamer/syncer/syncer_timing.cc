@@ -15,6 +15,7 @@ extern "C" {
 }
 
 #include "mw/streamer/ffmpeg/error.h"
+#include "streamer/ffmpeg/video_color.h"
 
 namespace mw::streamer::internal {
 namespace {
@@ -35,12 +36,7 @@ ffmpeg::Frame BlackFrame(const AvEncoderConfig& config) {
     throw std::invalid_argument("Syncer 默认黑帧需要有效的视频目标格式和尺寸");
   }
   const auto format = config.video_pixel_format;
-  const bool full_range =
-      (descriptor->flags & AV_PIX_FMT_FLAG_RGB) != 0 ||
-      format == AV_PIX_FMT_YUVJ420P || format == AV_PIX_FMT_YUVJ422P ||
-      format == AV_PIX_FMT_YUVJ444P || format == AV_PIX_FMT_YUVJ440P ||
-      format == AV_PIX_FMT_YUVJ411P;
-  frame->color_range = full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+  FillVideoColorDefaults(*frame.get());
   ffmpeg::FfmpegException::throwIfError(av_frame_get_buffer(frame.get(), 0),
                                         "分配 Syncer CPU 黑帧");
   const ptrdiff_t strides[]{frame->linesize[0], frame->linesize[1],

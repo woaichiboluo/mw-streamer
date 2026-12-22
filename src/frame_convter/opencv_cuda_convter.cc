@@ -99,16 +99,18 @@ Color ReadColor(const AVFrame& frame, AVPixelFormat format) {
   }
   const float scale = color.p010 ? 4.0F : 1.0F;
   color.c_offset = 128.0F * scale;
-  if (frame.color_range == AVCOL_RANGE_MPEG) {
+  if (frame.color_range == AVCOL_RANGE_UNSPECIFIED ||
+      frame.color_range == AVCOL_RANGE_MPEG) {
     color.y_offset = 16.0F * scale;
     color.y_span = 219.0F * scale;
     color.c_span = 224.0F * scale;
   } else if (frame.color_range == AVCOL_RANGE_JPEG) {
     color.y_span = color.c_span = color.p010 ? 1023.0F : 255.0F;
   } else {
-    throw std::invalid_argument("CUDA 转换需要原生 color_range");
+    throw std::invalid_argument("CUDA 转换不支持该 color_range");
   }
   switch (frame.chroma_location) {
+    case AVCHROMA_LOC_UNSPECIFIED:
     case AVCHROMA_LOC_LEFT:
       color.chroma_y = 0.5F;
       break;
@@ -128,7 +130,7 @@ Color ReadColor(const AVFrame& frame, AVPixelFormat format) {
       color.chroma_y = 1.0F;
       break;
     default:
-      throw std::invalid_argument("CUDA 转换需要原生 chroma_location");
+      throw std::invalid_argument("CUDA 转换不支持该 chroma_location");
   }
   if (frame.color_trc == AVCOL_TRC_SMPTE2084 ||
       frame.color_trc == AVCOL_TRC_ARIB_STD_B67) {
