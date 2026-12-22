@@ -131,6 +131,7 @@ struct FormatCloser {
 };
 
 struct DecodedFile {
+  std::uint32_t video_tag = 0;
   std::vector<double> video_times;
   std::vector<double> video_packet_pts;
   std::vector<std::int64_t> audio_packet_dts;
@@ -149,9 +150,12 @@ DecodedFile DecodeFile(const std::string& path) {
   std::unique_ptr<AVFormatContext, FormatCloser> format(raw);
   ffmpeg::FfmpegException::throwIfError(avformat_find_stream_info(raw, nullptr),
                                         "读取 writer 输出轨道");
+  DecodedFile output;
   std::vector<std::unique_ptr<ffmpeg::CodecContext>> decoders(raw->nb_streams);
   for (unsigned index = 0; index < raw->nb_streams; ++index) {
     auto* stream = raw->streams[index];
+    if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+      output.video_tag = stream->codecpar->codec_tag;
     const auto* codec = avcodec_find_decoder(stream->codecpar->codec_id);
     if (!codec) throw std::runtime_error("找不到 writer 输出解码器");
     decoders[index] = std::make_unique<ffmpeg::CodecContext>(codec);
@@ -163,7 +167,6 @@ DecodedFile DecodeFile(const std::string& path) {
     ffmpeg::FfmpegException::throwIfError(
         avcodec_open2(context, codec, nullptr), "打开 writer 输出解码器");
   }
-  DecodedFile output;
   const auto receive = [&](unsigned index) {
     auto* decoder = decoders[index]->get();
     for (;;) {
@@ -557,7 +560,8 @@ TEST_CASE("Writer 复用 CUDA 设备编码硬件帧并保留来源属性",
   auto config = Config();
   config.width = 256;
   config.height = 256;
-  config.video_encoder_name = "h264_nvenc";
+  SECTION("H.264") { config.video_encoder_name = "h264_nvenc"; }
+  SECTION("HEVC") { config.video_encoder_name = "hevc_nvenc"; }
   config.video_options = {{"preset", "p1"}};
   writer.Open(directory.File(), config);
   std::unique_ptr<AVBufferRef, BufferUnref> pool(
@@ -588,6 +592,9 @@ TEST_CASE("Writer 复用 CUDA 设备编码硬件帧并保留来源属性",
   }
   writer.Finish();
   const auto decoded = DecodeFile(directory.File());
+  CHECK(decoded.video_tag == (config.video_encoder_name == "hevc_nvenc"
+                                  ? MKTAG('h', 'v', 'c', '1')
+                                  : MKTAG('a', 'v', 'c', '1')));
   REQUIRE(decoded.video_times.size() == 8);
   for (std::size_t index = 0; index < decoded.video_times.size(); ++index)
     CHECK(std::abs(decoded.video_times[index] -

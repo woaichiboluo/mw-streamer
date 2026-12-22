@@ -73,8 +73,9 @@ class PacketFileWriter final {
                                   info.codec_parameters.get()),
           "复制录像轨道参数");
       stream->codecpar->codec_tag = 0;
-      // The outer FFmpeg HLS muxer checks HEVC's tag even for MPEG-TS.
-      if (hls_ && stream->codecpar->codec_id == AV_CODEC_ID_HEVC) {
+      // QuickTime expects hvc1 for HEVC in MP4. The HLS muxer also checks
+      // this tag even when writing MPEG-TS segments.
+      if (stream->codecpar->codec_id == AV_CODEC_ID_HEVC) {
         stream->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
       }
       stream->time_base = info.time_base;

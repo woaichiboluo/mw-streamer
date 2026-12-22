@@ -189,6 +189,9 @@ void CheckRecording(const std::string& path, const Media& source) {
     recorded.codec_parameters = ffmpeg::CodecParameters(*stream->codecpar);
     CHECK(recorded.codec_parameters.get()->codec_id ==
           original.codec_parameters.get()->codec_id);
+    if (fs::u8path(path).extension() == ".mp4" &&
+        stream->codecpar->codec_id == AV_CODEC_ID_HEVC)
+      CHECK(stream->codecpar->codec_tag == MKTAG('h', 'v', 'c', '1'));
     // Compare encoded content including AAC padding, independent of how each
     // container represents the audio edit or trim.
     const bool decode_padding = stream->codecpar->codec_id == AV_CODEC_ID_AAC;
