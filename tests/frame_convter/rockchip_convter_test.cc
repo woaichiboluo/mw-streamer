@@ -526,7 +526,7 @@ TEST_CASE(
   auto retained = converter.ToFrame(native, reference, stream);
   CHECK(retained->pts == source->pts);
   CHECK(retained->data[0] == source->data[0]);
-  auto input = rockchip.ToBgrImage(source, stream);
+  auto input = converter.ToBgrImage(source, stream);
   REQUIRE_FALSE(IsNativeFrame(input));
   REQUIRE(input.backend() == converter.backend());
   auto target = converter.AllocateImage(320, 240);
@@ -537,7 +537,7 @@ TEST_CASE(
   stream.Wait();
   CHECK(output->width == 320);
   CHECK(output->pts == source->pts);
-  CheckSample(AsUMat(rockchip.ToBgrImage(output, stream)));
+  CheckSample(AsUMat(converter.ToBgrImage(output, stream)));
   mw::image::CpuStream cpu;
   REQUIRE_THROWS_AS(converter.ToImage(source, cpu), std::invalid_argument);
   source.Unref();

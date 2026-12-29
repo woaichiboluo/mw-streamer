@@ -6,7 +6,7 @@
 
 namespace mw::frame_convter {
 
-// ToImage returns BGR U8C3 on CPU/CUDA or a native frame on Rockchip.
+// Invalid inputs or incompatible backends throw std::invalid_argument.
 // Stream and Image must match the converter backend.
 // Keep the converter, input and output alive until stream completion. Release
 // all pool-backed images before destroying their CUDA converter.
@@ -20,11 +20,20 @@ class MW_FRAME_CONVTER_API ImageConvter {
   // Uninitialized BGR render target suitable for ToFrame. Write into the
   // supplied storage to retain the hardware backing.
   virtual image::Image AllocateImage(int width, int height) = 0;
+  // Retain a ready, reference-counted native frame read-only without copying
+  // or queuing work. The image may outlive the source and converter.
   virtual image::Image ToImage(const streamer::ffmpeg::Frame& source,
                                image::Stream& stream) = 0;
+  // Full native images retain the original pixels and properties. The
+  // reference format must match. Native ROIs are rejected. BGR images
+  // inherit the reference properties during conversion.
   virtual streamer::ffmpeg::Frame ToFrame(
       const image::Image& pixels, const streamer::ffmpeg::Frame& reference,
       image::Stream& stream) = 0;
+
+  // Convert to BGR U8C3 on the supplied stream.
+  virtual image::Image ToBgrImage(const streamer::ffmpeg::Frame& source,
+                                  image::Stream& stream) = 0;
 
   ImageConvter(const ImageConvter&) = delete;
   ImageConvter& operator=(const ImageConvter&) = delete;

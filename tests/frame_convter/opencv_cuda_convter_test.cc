@@ -224,10 +224,11 @@ TEST_CASE("CUDA native images retain both planes and clone cropped views",
   OpencvCudaConvter converter(device, 0);
   auto software =
       SoftwareSample(format, AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, 63, 102, 240);
-  REQUIRE_THROWS_AS(mw::image::WrapCudaFrame(software), std::invalid_argument);
+  mw::image::CudaStream stream;
+  REQUIRE_THROWS_AS(converter.ToImage(software, stream), std::invalid_argument);
   auto frame = converter.CpuFrameToCuda(software);
   WaitForFrame(frame);
-  auto image = mw::image::WrapCudaFrame(frame);
+  auto image = converter.ToImage(frame, stream);
   REQUIRE(mw::image::IsNativeFrame(image));
   REQUIRE(mw::image::AsNativeFrame(image)->data[0] == frame->data[0]);
   REQUIRE(mw::image::AsNativeFrame(image)->data[1] == frame->data[1]);
@@ -235,6 +236,19 @@ TEST_CASE("CUDA native images retain both planes and clone cropped views",
   auto roi = image.Roi({1, 2, 16, 8}).Roi({2, 1, 8, 4});
   REQUIRE(roi.offset() ==
           3 * image.stride() + (format == AV_PIX_FMT_NV12 ? 3U : 6U));
+  auto reference = mw::image::AsNativeFrame(image).Ref();
+  reference->pts = software->pts + 1;
+  const auto output = converter.ToFrame(image, reference, stream);
+  CHECK(output->data[0] == reference->data[0]);
+  CHECK(output->pts == software->pts);
+  REQUIRE_THROWS_AS(converter.ToFrame(roi, reference, stream),
+                    std::invalid_argument);
+  auto other = converter.CpuFrameToCuda(SoftwareSample(
+      format == AV_PIX_FMT_NV12 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12,
+      AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, 63, 102, 240));
+  WaitForFrame(other);
+  REQUIRE_THROWS_AS(converter.ToFrame(image, other, stream),
+                    std::invalid_argument);
   auto clone = roi.Clone();
   REQUIRE(mw::image::NativeFrameRoi(clone).x == 3);
   REQUIRE(mw::image::NativeFrameRoi(clone).y == 3);
@@ -1283,7 +1297,7 @@ TEST_CASE("CUDA ImageConvter keeps all work on the caller stream",
   mw::image::CudaStream stream(
       cv::cuda::StreamAccessor::wrapStream(external.get()));
   uploaded = cuda.CpuFrameToCuda(software, external.get());
-  image = converter.ToImage(uploaded, stream);
+  image = converter.ToBgrImage(uploaded, stream);
   REQUIRE(image.backend() == converter.backend());
   target = converter.AllocateImage(image.width(), image.height());
   auto native = AsGpuMat(target);
@@ -1295,6 +1309,7 @@ TEST_CASE("CUDA ImageConvter keeps all work on the caller stream",
   auto direct = converter.Allocate(uploaded, image.width(), image.height());
   CHECK(direct->pts == uploaded->pts);
   mw::image::CpuStream cpu;
+  REQUIRE_THROWS_AS(converter.ToBgrImage(uploaded, cpu), std::invalid_argument);
   REQUIRE_THROWS_AS(converter.ToImage(uploaded, cpu), std::invalid_argument);
   REQUIRE_THROWS_AS(
       converter.ToFrame(mw::image::WrapMat(cv::Mat(2, 2, CV_8UC3)), uploaded,

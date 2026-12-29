@@ -43,6 +43,8 @@ class MW_FRAME_CONVTER_API OpencvCudaConvter final : public ImageConvter {
   image::Image AllocateImage(int width, int height) override;
   image::Image ToImage(const streamer::ffmpeg::Frame& source,
                        image::Stream& stream) override;
+  image::Image ToBgrImage(const streamer::ffmpeg::Frame& source,
+                          image::Stream& stream) override;
   streamer::ffmpeg::Frame ToFrame(const image::Image& pixels,
                                   const streamer::ffmpeg::Frame& reference,
                                   image::Stream& stream) override;
@@ -102,6 +104,9 @@ class MW_FRAME_CONVTER_API OpencvCudaConvter final : public ImageConvter {
                                   cudaStream_t stream = nullptr);
 
  private:
+  void CheckNativeContexts(const streamer::ffmpeg::Frame& source,
+                           const streamer::ffmpeg::Frame& reference,
+                           cudaStream_t stream) const;
   class Impl;
   std::unique_ptr<Impl> impl_;
 };

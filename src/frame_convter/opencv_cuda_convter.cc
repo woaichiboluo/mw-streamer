@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <opencv2/core/cuda_stream_accessor.hpp>
 #include <stdexcept>
 #include <string>
 
@@ -295,31 +296,31 @@ CUcontext DeviceContext(const ffmpeg::HwDeviceContext& device) {
   return cuda->cuda_ctx;
 }
 
-Color ValidateCudaSource(const ffmpeg::Frame& frame, cudaStream_t stream) {
+AVPixelFormat ValidateCudaSource(const ffmpeg::Frame& frame,
+                                 cudaStream_t stream, CUcontext expected) {
   const auto& context = FrameContext(frame);
   CheckSize(frame->width, frame->height);
   if (frame->width > context.width || frame->height > context.height) {
     throw std::invalid_argument("CUDA 帧尺寸超过硬件帧池尺寸");
   }
-  const auto color = ReadColor(*frame.get(), context.sw_format);
+  const bool p010 = context.sw_format == AV_PIX_FMT_P010LE;
 
   const auto& device =
       *static_cast<const AVCUDADeviceContext*>(context.device_ctx->hwctx);
 
-  CheckContext(device, stream);
-  const auto bytes =
-      static_cast<std::size_t>(frame->width) * (color.p010 ? 2U : 1U);
+  if (CheckContext(device, stream) != expected)
+    throw std::invalid_argument("CUDA 帧不属于转换器绑定的上下文");
+  const auto bytes = static_cast<std::size_t>(frame->width) * (p010 ? 2U : 1U);
   for (int plane = 0; plane < 2; ++plane) {
     if (frame->linesize[plane] <= 0 ||
-        (color.p010 &&
-         (frame->linesize[plane] % 2 ||
-          reinterpret_cast<std::uintptr_t>(frame->data[plane]) % 2)) ||
+        (p010 && (frame->linesize[plane] % 2 ||
+                  reinterpret_cast<std::uintptr_t>(frame->data[plane]) % 2)) ||
         static_cast<std::size_t>(frame->linesize[plane]) < bytes) {
       throw std::invalid_argument("CUDA 帧平面步长无效");
     }
     CheckPointer(frame->data[plane], device.cuda_ctx);
   }
-  return color;
+  return context.sw_format;
 }
 }  // namespace
 
@@ -365,12 +366,33 @@ ffmpeg::Frame OpencvCudaConvter::allocate(const ffmpeg::Frame& reference,
   return output;
 }
 
+image::Image OpencvCudaConvter::ToImage(const ffmpeg::Frame& source,
+                                        image::Stream& stream) {
+  auto* cuda = dynamic_cast<image::CudaStream*>(&stream);
+  if (!cuda) throw std::invalid_argument("Expected CUDA stream");
+  ValidateCudaSource(source,
+                     cv::cuda::StreamAccessor::getStream(cuda->native()),
+                     impl_->context);
+  if (!source->buf[0])
+    throw std::invalid_argument("CUDA frame must own its buffer");
+  return image::internal::WrapNativeFrame(source);
+}
+
+void OpencvCudaConvter::CheckNativeContexts(const ffmpeg::Frame& source,
+                                            const ffmpeg::Frame& reference,
+                                            cudaStream_t stream) const {
+  const auto& device = *static_cast<const AVCUDADeviceContext*>(
+      FrameContext(source).device_ctx->hwctx);
+  impl_->CheckDevice(CheckContext(device, stream));
+  impl_->CheckDevice(static_cast<const AVCUDADeviceContext*>(
+                         FrameContext(reference).device_ctx->hwctx)
+                         ->cuda_ctx);
+}
+
 cv::cuda::GpuMat OpencvCudaConvter::ToMat(const ffmpeg::Frame& frame,
                                           cudaStream_t stream) {
-  const auto color = ValidateCudaSource(frame, stream);
-  impl_->CheckDevice(static_cast<const AVCUDADeviceContext*>(
-                         FrameContext(frame).device_ctx->hwctx)
-                         ->cuda_ctx);
+  const auto format = ValidateCudaSource(frame, stream, impl_->context);
+  const auto color = ReadColor(*frame.get(), format);
   const auto matrix = ColorMatrix(color, true);
   cv::cuda::GpuMat output(frame->height, frame->width, CV_8UC3,
                           &impl_->buffers);
@@ -504,12 +526,6 @@ image::Image OpencvCudaConvter::AllocateImage(int width, int height) {
 }  // namespace mw::frame_convter
 
 namespace mw::image {
-Image WrapCudaFrame(const streamer::ffmpeg::Frame& frame) {
-  frame_convter::ValidateCudaSource(frame, nullptr);
-  if (!frame->buf[0])
-    throw std::invalid_argument("CUDA frame must own its buffer");
-  return internal::WrapNativeFrame(frame);
-}
 CudaFrameColor GetCudaFrameColor(const Image& image) {
   const auto& frame = AsNativeFrame(image);
   const auto color = frame_convter::ReadColor(

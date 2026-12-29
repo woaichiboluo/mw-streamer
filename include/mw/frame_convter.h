@@ -4,6 +4,7 @@
 #include "mw/frame_convter/image_convter.h"
 #include "mw/frame_convter/opencv_cpu_convter.h"
 #include "mw/image/image.h"
+#include "mw/image/native_frame.h"
 #include "mw/image/opencv.h"
 #include "mw/image/stream.h"
 

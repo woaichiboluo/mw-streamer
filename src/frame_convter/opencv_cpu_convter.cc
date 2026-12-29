@@ -13,6 +13,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "image/native_frame.h"
 #include "mw/image/opencv.h"
 #include "mw/streamer/ffmpeg/error.h"
 
@@ -260,6 +261,16 @@ void WriteBgr(const ffmpeg::Frame& frame, const cv::Mat& output) {
 }
 
 }  // namespace
+
+image::Image OpencvCpuConvter::ToImage(const ffmpeg::Frame& source,
+                                       image::Stream& stream) {
+  if (!dynamic_cast<image::CpuStream*>(&stream))
+    throw std::invalid_argument("Expected CPU stream");
+  ValidateCpuPixels(source);
+  if (!source->buf[0])
+    throw std::invalid_argument("CPU frame must own its buffer");
+  return image::internal::WrapNativeFrame(source);
+}
 
 cv::Mat OpencvCpuConvter::ToMat(const ffmpeg::Frame& frame) {
   ValidateCpuPixels(frame);

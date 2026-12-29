@@ -59,20 +59,21 @@ class MW_FRAME_CONVTER_API Image final {
   Image Roi(ImageRect rect) const;
   // Deep-copy the pixels using the source backend. Empty stays
   // empty. DMA-BUFs may be mapped for CPU access. Native views retain
-  // chroma alignment by cloning both full planes and preserving the ROI.
+  // chroma alignment by cloning all full planes and preserving the ROI.
   Image Clone() const;
 
   bool empty() const noexcept { return !storage_; }
   ImageSize size() const noexcept;
   int width() const noexcept { return size().width; }
   int height() const noexcept { return size().height; }
-  // Native frames use luma bytes. For packed NV15 use NativeFrameRoi
-  // for exact pixel coordinates.
+  // Native frames use the absolute first-plane stride and byte offset from
+  // its lowest row address. Use NativeFrameRoi for exact pixel coordinates
+  // and AsNativeFrame for signed per-plane strides.
   std::size_t stride() const noexcept;
   std::size_t offset() const noexcept;
   // An empty image has no backend or type. These queries throw logic_error.
   ImageBackend backend() const;
-  // Native multi-plane frames have no single ImageType and throw logic_error.
+  // Native frames have no single ImageType and throw logic_error.
   ImageType type() const;
 
  private:
@@ -81,7 +82,7 @@ class MW_FRAME_CONVTER_API Image final {
   std::shared_ptr<const Storage> storage_;
 };
 
-// Native hardware frames are read-only and cannot be reused as Mat storage.
+// Native frames are read-only and cannot be reused as Mat storage.
 MW_FRAME_CONVTER_API bool IsNativeFrame(const Image& image) noexcept;
 
 // Compile-time choice of storage, independent of other callers. Create

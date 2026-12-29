@@ -14,6 +14,7 @@ extern "C" {
 #include <libavutil/dict.h>
 }
 
+#include "mw/image/native_frame.h"
 #include "mw/image/opencv.h"
 
 namespace {
@@ -389,7 +390,8 @@ TEST_CASE(
   auto direct = converter.Allocate(source, 12, 6);
   CHECK(direct->width == 12);
   CHECK(direct->pts == source->pts);
-  auto input = converter.ToImage(source, stream);
+  auto input = converter.ToBgrImage(source, stream);
+  CHECK(cv::norm(AsMat(input), cpu.ToMat(source), cv::NORM_INF) == 0);
   REQUIRE(input.backend() == converter.backend());
   auto target = converter.AllocateImage(12, 6);
   auto native = AsMat(target);
@@ -405,3 +407,65 @@ TEST_CASE(
 }
 
 }  // namespace
+
+TEST_CASE("CPU native views retain padded planes and original properties",
+          "[image-convter]") {
+  OpencvCpuConvter cpu;
+  mw::frame_convter::ImageConvter& converter = cpu;
+  mw::image::CpuStream stream;
+  auto source = Gray(AVCOL_RANGE_UNSPECIFIED, 100);
+  const auto native = converter.ToImage(source, stream);
+  REQUIRE(IsNativeFrame(native));
+  CHECK(native.backend() == converter.backend());
+  CHECK_THROWS_AS(AsMat(native), std::invalid_argument);
+  CHECK_THROWS_AS(native.type(), std::logic_error);
+  CHECK_THROWS_AS(converter.ToBgrImage(source, stream), std::invalid_argument);
+  for (int i = 0; i < 3; ++i) {
+    CHECK(AsNativeFrame(native)->data[i] == source->data[i]);
+    CHECK(AsNativeFrame(native)->linesize[i] == source->linesize[i]);
+  }
+  source.Unref();
+  auto reference = Reference(AV_PIX_FMT_YUV420P);
+  reference->pts = 987;
+  auto output = converter.ToFrame(native, reference, stream);
+  CHECK(output->pts == 12345);
+  CHECK(output->data[0] == AsNativeFrame(native)->data[0]);
+  CHECK_THROWS_AS(converter.ToFrame(native, Reference(AV_PIX_FMT_NV12), stream),
+                  std::invalid_argument);
+  auto roi = native.Roi({1, 1, 12, 6}).Roi({2, 1, 6, 4});
+  CHECK(roi.offset() == 2 * native.stride() + 3);
+  CHECK_THROWS_AS(converter.ToFrame(roi, reference, stream),
+                  std::invalid_argument);
+  const auto clone = roi.Clone();
+  CHECK(NativeFrameRoi(clone).x == 3);
+  CHECK(NativeFrameRoi(clone).y == 2);
+  for (int i = 0; i < 3; ++i) {
+    CHECK(AsNativeFrame(clone)->data[i] != output->data[i]);
+    CHECK(AsNativeFrame(clone)->data[i][0] == output->data[i][0]);
+  }
+}
+
+TEST_CASE("CPU native views preserve negative packed strides",
+          "[image-convter]") {
+  OpencvCpuConvter converter;
+  mw::image::CpuStream stream;
+  auto source = Reference(AV_PIX_FMT_BGR24);
+  REQUIRE(av_frame_get_buffer(source.get(), 64) == 0);
+  const int stride = source->linesize[0];
+  source->data[0] += (source->height - 1) * stride;
+  source->linesize[0] = -stride;
+  source->data[0][-stride + 6] = 77;
+  const auto native = converter.ToImage(source, stream);
+  CHECK(native.stride() == static_cast<std::size_t>(stride));
+  CHECK(AsNativeFrame(native)->linesize[0] == -stride);
+  const auto roi = native.Roi({2, 1, 4, 3});
+  CHECK(roi.offset() ==
+        static_cast<std::size_t>((source->height - 2) * stride + 6));
+  const auto clone = roi.Clone();
+  const auto& copy = AsNativeFrame(clone);
+  CHECK(copy->data[0][copy->linesize[0] + 6] == 77);
+  auto borrowed = Reference(AV_PIX_FMT_BGR24);
+  borrowed->data[0] = source->data[0];
+  borrowed->linesize[0] = -stride;
+  CHECK_THROWS_AS(converter.ToImage(borrowed, stream), std::invalid_argument);
+}

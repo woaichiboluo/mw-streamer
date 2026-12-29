@@ -13,8 +13,9 @@ namespace mw::frame_convter {
 // AVFrame color_range. Unspecified colorspace uses BT709 for conversion;
 // properties are preserved. Unsupported matrices and missing ranges throw.
 // Calls are synchronous and independent, and may run concurrently. Inputs must
-// remain alive and read-only for the call. Returned buffers are independently
-// owned; an OpenCV ROI and padded/negative FFmpeg linesizes are supported.
+// remain alive and read-only for the call. ToImage shares the original pixels.
+// Converted buffers are independently owned and an OpenCV ROI and
+// padded/negative FFmpeg linesizes are supported.
 class MW_FRAME_CONVTER_API OpencvCpuConvter final : public ImageConvter {
  public:
   image::ImageBackend backend() const noexcept override {
@@ -25,6 +26,8 @@ class MW_FRAME_CONVTER_API OpencvCpuConvter final : public ImageConvter {
   image::Image AllocateImage(int width, int height) override;
   image::Image ToImage(const streamer::ffmpeg::Frame& source,
                        image::Stream& stream) override;
+  image::Image ToBgrImage(const streamer::ffmpeg::Frame& source,
+                          image::Stream& stream) override;
   streamer::ffmpeg::Frame ToFrame(const image::Image& pixels,
                                   const streamer::ffmpeg::Frame& reference,
                                   image::Stream& stream) override;

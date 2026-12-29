@@ -25,14 +25,10 @@ class MW_FRAME_CONVTER_API RockchipConvter final : public ImageConvter {
   image::Image AllocateImage(int width, int height) override;
   // Explicit conversion to a BGR UMat.
   image::Image ToBgrImage(const streamer::ffmpeg::Frame& source,
-                          image::Stream& stream);
+                          image::Stream& stream) override;
   // Retain the original read-only RKMPP frame without color conversion.
   image::Image ToImage(const streamer::ffmpeg::Frame& source,
                        image::Stream& stream) override;
-  // A full native image returns a read-only reference with its original
-  // properties. The reference must match its format. Cropped views are
-  // rejected. BGR inputs are converted and inherit the supplied reference
-  // properties.
   streamer::ffmpeg::Frame ToFrame(const image::Image& pixels,
                                   const streamer::ffmpeg::Frame& reference,
                                   image::Stream& stream) override;

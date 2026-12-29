@@ -26,7 +26,9 @@ int main() {
   mw::image::Stream& stream = cpu_stream;
   const mw::image::Image pixels = converter.ToImage(frame, stream);
   if (pixels.backend() != converter.backend() ||
-      mw::image::AsMat(pixels).size() != image.size())
+      mw::image::AsNativeFrame(pixels)->data[0] != frame->data[0] ||
+      mw::image::AsMat(converter.ToBgrImage(frame, stream)).size() !=
+          image.size())
     return 1;
   const auto output = converter.ToFrame(pixels, reference, stream);
   stream.Wait();

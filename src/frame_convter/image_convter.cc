@@ -3,6 +3,10 @@
 #include <stdexcept>
 #include <string>
 
+extern "C" {
+#include <libavutil/hwcontext.h>
+}
+
 #include "mw/frame_convter/opencv_cpu_convter.h"
 #include "mw/image/opencv.h"
 #if MW_CONVTER_ENABLE_GPUMAT
@@ -10,8 +14,8 @@
 
 #include "mw/frame_convter/opencv_cuda_convter.h"
 #endif
-#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
 #include "image/native_frame.h"
+#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
 #include "mw/frame_convter/rockchip_convter.h"
 #endif
 
@@ -59,15 +63,34 @@ T& Require(const ImageConvter& converter, Stream& stream,
         (pixels->empty() ? "empty" : Name(pixels->backend())));
   return *native;
 }
+Frame PassThrough(const Image& pixels, const Frame& reference) {
+  const auto& source = AsNativeFrame(pixels);
+  if (pixels.width() != source->width || pixels.height() != source->height)
+    throw std::invalid_argument(
+        "A native ROI cannot be passed through as a whole frame");
+  if (!reference.get() || reference->format != source->format ||
+      !!reference->hw_frames_ctx != !!source->hw_frames_ctx)
+    throw std::invalid_argument("Native frame format mismatch");
+  if (source->hw_frames_ctx) {
+    const auto* src =
+        reinterpret_cast<const AVHWFramesContext*>(source->hw_frames_ctx->data);
+    const auto* ref = reinterpret_cast<const AVHWFramesContext*>(
+        reference->hw_frames_ctx->data);
+    if (!ref || ref->sw_format != src->sw_format)
+      throw std::invalid_argument("Native frame format mismatch");
+  }
+  return source.Ref();
+}
 }  // namespace
 
-Image OpencvCpuConvter::ToImage(const Frame& source, Stream& stream) {
+Image OpencvCpuConvter::ToBgrImage(const Frame& source, Stream& stream) {
   Require<image::CpuStream>(*this, stream);
   return image::WrapMat(ToMat(source));
 }
 Frame OpencvCpuConvter::ToFrame(const Image& pixels, const Frame& reference,
                                 Stream& stream) {
   Require<image::CpuStream>(*this, stream, &pixels);
+  if (IsNativeFrame(pixels)) return PassThrough(pixels, reference);
   return ToFrame(AsMat(pixels), reference);
 }
 
@@ -76,7 +99,7 @@ Frame OpencvCudaConvter::Allocate(const Frame& reference, int width,
                                   int height) {
   return allocate(reference, width, height);
 }
-Image OpencvCudaConvter::ToImage(const Frame& source, Stream& stream) {
+Image OpencvCudaConvter::ToBgrImage(const Frame& source, Stream& stream) {
   auto& cuda = Require<image::CudaStream>(*this, stream);
   auto mat = ToMat(source, cv::cuda::StreamAccessor::getStream(cuda.native()));
   try {
@@ -91,8 +114,12 @@ Image OpencvCudaConvter::ToImage(const Frame& source, Stream& stream) {
 Frame OpencvCudaConvter::ToFrame(const Image& pixels, const Frame& reference,
                                  Stream& stream) {
   auto& cuda = Require<image::CudaStream>(*this, stream, &pixels);
-  return ToFrame(AsGpuMat(pixels), reference,
-                 cv::cuda::StreamAccessor::getStream(cuda.native()));
+  auto handle = cv::cuda::StreamAccessor::getStream(cuda.native());
+  if (IsNativeFrame(pixels)) {
+    CheckNativeContexts(AsNativeFrame(pixels), reference, handle);
+    return PassThrough(pixels, reference);
+  }
+  return ToFrame(AsGpuMat(pixels), reference, handle);
 }
 #endif
 
@@ -114,19 +141,7 @@ Frame RockchipConvter::ToFrame(const Image& pixels, const Frame& reference,
                                Stream& stream) {
   CheckQueue(*this, stream, &pixels);
   if (IsNativeFrame(pixels)) {
-    const auto& source = AsNativeFrame(pixels);
-    if (pixels.width() != source->width || pixels.height() != source->height)
-      throw std::invalid_argument(
-          "A native ROI cannot be passed through as a whole frame");
-    if (!reference.get() || !reference->hw_frames_ctx ||
-        reference->format != source->format ||
-        reinterpret_cast<const AVHWFramesContext*>(
-            reference->hw_frames_ctx->data)
-                ->sw_format != reinterpret_cast<const AVHWFramesContext*>(
-                                   source->hw_frames_ctx->data)
-                                   ->sw_format)
-      throw std::invalid_argument("Native frame format mismatch");
-    return source.Ref();
+    return PassThrough(pixels, reference);
   }
   return ToFrame(AsUMat(pixels), reference);
 }
