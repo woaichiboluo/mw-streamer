@@ -3,11 +3,14 @@
 #include <type_traits>
 #include <variant>
 
+#include "image/native_frame.h"
 #include "mw/image/opencv.h"
+extern "C" {
+#include <libavutil/hwcontext.h>
+}
 #if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
 #include <libdrm/drm_fourcc.h>
 
-#include "image/native_frame.h"
 extern "C" {
 #include <libavutil/hwcontext_drm.h>
 }
@@ -15,7 +18,7 @@ extern "C" {
 
 namespace mw::image {
 namespace {
-#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+#if MW_CONVTER_ENABLE_GPUMAT || (MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP)
 struct FrameView {
   std::shared_ptr<const streamer::ffmpeg::Frame> frame;
   int x, y, cols, rows;
@@ -27,11 +30,16 @@ struct FrameView {
         y(roi.y),
         cols(roi.width),
         rows(roi.height),
-        step(static_cast<std::size_t>(
-            reinterpret_cast<const AVDRMFrameDescriptor*>(source->data[0])
-                ->layers[0]
-                .planes[0]
-                .pitch)) {}
+        step(static_cast<std::size_t>(source->linesize[0])) {
+#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+    if (source->format == AV_PIX_FMT_DRM_PRIME)
+      step = static_cast<std::size_t>(
+          reinterpret_cast<const AVDRMFrameDescriptor*>(source->data[0])
+              ->layers[0]
+              .planes[0]
+              .pitch);
+#endif
+  }
   FrameView operator()(cv::Rect roi) const {
     auto view = *this;
     view.x += roi.x;
@@ -41,10 +49,32 @@ struct FrameView {
     return view;
   }
   FrameView clone() const {
+#if MW_CONVTER_ENABLE_GPUMAT
+    if ((*frame)->format == AV_PIX_FMT_CUDA) {
+      auto copy = frame->Ref();
+      if (av_frame_make_writable(copy.get()) < 0)
+        throw std::runtime_error("CUDA frame copy failed");
+      return FrameView(copy, {x, y, cols, rows});
+    }
+#endif
+#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
     return FrameView(internal::CloneNativeFrame(*frame), {x, y, cols, rows});
+#else
+    throw std::logic_error("Unknown native frame");
+#endif
   }
 };
 std::size_t NativeOffset(const FrameView& view) {
+#if MW_CONVTER_ENABLE_GPUMAT
+  if ((*view.frame)->format == AV_PIX_FMT_CUDA) {
+    const auto* ctx = reinterpret_cast<const AVHWFramesContext*>(
+        (*view.frame)->hw_frames_ctx->data);
+    return static_cast<std::size_t>(view.y) * view.step +
+           static_cast<std::size_t>(view.x) *
+               (ctx->sw_format == AV_PIX_FMT_P010LE ? 2 : 1);
+  }
+#endif
+#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
   const auto format =
       reinterpret_cast<const AVDRMFrameDescriptor*>((*view.frame)->data[0])
           ->layers[0]
@@ -54,10 +84,13 @@ std::size_t NativeOffset(const FrameView& view) {
          (format == DRM_FORMAT_NV12   ? x
           : format == DRM_FORMAT_P010 ? x * 2
                                       : x * 5 / 4);
+#else
+  throw std::logic_error("Unknown native frame");
+#endif
 }
 #endif
 using Native = std::variant<
-#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+#if MW_CONVTER_ENABLE_GPUMAT || (MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP)
     FrameView,
 #endif
 #if MW_CONVTER_ENABLE_UMAT
@@ -99,7 +132,7 @@ struct Image::Storage {
 };
 
 struct ImageAccess {
-#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+#if MW_CONVTER_ENABLE_GPUMAT || (MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP)
   static const FrameView* View(const Image& image) noexcept {
     return image.storage_ ? std::get_if<FrameView>(&image.storage_->native)
                           : nullptr;
@@ -122,7 +155,7 @@ struct ImageAccess {
   }
 };
 
-#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+#if MW_CONVTER_ENABLE_GPUMAT || (MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP)
 bool IsNativeFrame(const Image& image) noexcept {
   return ImageAccess::View(image) != nullptr;
 }
@@ -139,7 +172,8 @@ ImageRect NativeFrameRoi(const Image& image) {
 Image internal::WrapNativeFrame(const streamer::ffmpeg::Frame& frame) {
   return ImageAccess::Wrap(
       FrameView(frame, {0, 0, frame->width, frame->height}),
-      ImageBackend::kUMat);
+      frame->format == AV_PIX_FMT_CUDA ? ImageBackend::kGpuMat
+                                       : ImageBackend::kUMat);
 }
 #else
 bool IsNativeFrame(const Image&) noexcept { return false; }
@@ -235,7 +269,7 @@ ImageType Image::type() const {
   if (empty()) throw std::logic_error("Empty image has no type");
   return std::visit(
       [](const auto& mat) -> ImageType {
-#if MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP
+#if MW_CONVTER_ENABLE_GPUMAT || (MW_CONVTER_ENABLE_UMAT && MW_ENABLE_RKMPP)
         if constexpr (std::is_same_v<std::decay_t<decltype(mat)>, FrameView>)
           throw std::logic_error(
               "Native hardware frames have no packed ImageType");

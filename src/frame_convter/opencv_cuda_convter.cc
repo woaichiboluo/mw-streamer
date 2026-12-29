@@ -21,6 +21,7 @@ extern "C" {
 #include "cuda_pixels.h"
 #include "frame_convter/cuda_buffer_pool.h"
 #include "frame_convter/hw_frame_pool.h"
+#include "image/native_frame.h"
 #include "mw/image/opencv.h"
 #include "mw/streamer/ffmpeg/error.h"
 
@@ -294,6 +295,32 @@ CUcontext DeviceContext(const ffmpeg::HwDeviceContext& device) {
   return cuda->cuda_ctx;
 }
 
+Color ValidateCudaSource(const ffmpeg::Frame& frame, cudaStream_t stream) {
+  const auto& context = FrameContext(frame);
+  CheckSize(frame->width, frame->height);
+  if (frame->width > context.width || frame->height > context.height) {
+    throw std::invalid_argument("CUDA 帧尺寸超过硬件帧池尺寸");
+  }
+  const auto color = ReadColor(*frame.get(), context.sw_format);
+
+  const auto& device =
+      *static_cast<const AVCUDADeviceContext*>(context.device_ctx->hwctx);
+
+  CheckContext(device, stream);
+  const auto bytes =
+      static_cast<std::size_t>(frame->width) * (color.p010 ? 2U : 1U);
+  for (int plane = 0; plane < 2; ++plane) {
+    if (frame->linesize[plane] <= 0 ||
+        (color.p010 &&
+         (frame->linesize[plane] % 2 ||
+          reinterpret_cast<std::uintptr_t>(frame->data[plane]) % 2)) ||
+        static_cast<std::size_t>(frame->linesize[plane]) < bytes) {
+      throw std::invalid_argument("CUDA 帧平面步长无效");
+    }
+    CheckPointer(frame->data[plane], device.cuda_ctx);
+  }
+  return color;
+}
 }  // namespace
 
 class OpencvCudaConvter::Impl {
@@ -340,29 +367,11 @@ ffmpeg::Frame OpencvCudaConvter::allocate(const ffmpeg::Frame& reference,
 
 cv::cuda::GpuMat OpencvCudaConvter::ToMat(const ffmpeg::Frame& frame,
                                           cudaStream_t stream) {
-  const auto& context = FrameContext(frame);
-  CheckSize(frame->width, frame->height);
-  if (frame->width > context.width || frame->height > context.height) {
-    throw std::invalid_argument("CUDA 帧尺寸超过硬件帧池尺寸");
-  }
-  const auto color = ReadColor(*frame.get(), context.sw_format);
+  const auto color = ValidateCudaSource(frame, stream);
+  impl_->CheckDevice(static_cast<const AVCUDADeviceContext*>(
+                         FrameContext(frame).device_ctx->hwctx)
+                         ->cuda_ctx);
   const auto matrix = ColorMatrix(color, true);
-  const auto& device =
-      *static_cast<const AVCUDADeviceContext*>(context.device_ctx->hwctx);
-  impl_->CheckDevice(device.cuda_ctx);
-  CheckContext(device, stream);
-  const auto bytes =
-      static_cast<std::size_t>(frame->width) * (color.p010 ? 2U : 1U);
-  for (int plane = 0; plane < 2; ++plane) {
-    if (frame->linesize[plane] <= 0 ||
-        (color.p010 &&
-         (frame->linesize[plane] % 2 ||
-          reinterpret_cast<std::uintptr_t>(frame->data[plane]) % 2)) ||
-        static_cast<std::size_t>(frame->linesize[plane]) < bytes) {
-      throw std::invalid_argument("CUDA 帧平面步长无效");
-    }
-    CheckPointer(frame->data[plane], device.cuda_ctx);
-  }
   cv::cuda::GpuMat output(frame->height, frame->width, CV_8UC3,
                           &impl_->buffers);
   const std::uint8_t* y = frame->data[0];
@@ -493,3 +502,22 @@ image::Image OpencvCudaConvter::AllocateImage(int width, int height) {
 }
 
 }  // namespace mw::frame_convter
+
+namespace mw::image {
+Image WrapCudaFrame(const streamer::ffmpeg::Frame& frame) {
+  frame_convter::ValidateCudaSource(frame, nullptr);
+  if (!frame->buf[0])
+    throw std::invalid_argument("CUDA frame must own its buffer");
+  return internal::WrapNativeFrame(frame);
+}
+CudaFrameColor GetCudaFrameColor(const Image& image) {
+  const auto& frame = AsNativeFrame(image);
+  const auto color = frame_convter::ReadColor(
+      *frame.get(), frame_convter::FrameContext(frame).sw_format);
+  const auto matrix = frame_convter::ColorMatrix(color, true);
+  CudaFrameColor result{{}, color.chroma_x, color.chroma_y, color.p010};
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 4; ++j) result.matrix[i][j] = matrix.values[i][j];
+  return result;
+}
+}  // namespace mw::image

@@ -27,6 +27,7 @@ extern "C" {
 #include <libavutil/hwcontext_cuda.h>
 }
 
+#include "mw/image/native_frame.h"
 #include "mw/image/opencv.h"
 #include "mw/streamer/ffmpeg/codec_context.h"
 #include "mw/streamer/ffmpeg/error.h"
@@ -214,6 +215,35 @@ void CheckYuv(const ffmpeg::Frame& frame, int y, int u, int v,
       }
     }
   }
+}
+
+TEST_CASE("CUDA native images retain both planes and clone cropped views",
+          "[.][frame-convter][cuda][native]") {
+  const auto format = GENERATE(AV_PIX_FMT_NV12, AV_PIX_FMT_P010LE);
+  auto device = PrimaryDevice();
+  OpencvCudaConvter converter(device, 0);
+  auto software =
+      SoftwareSample(format, AVCOL_SPC_BT709, AVCOL_RANGE_MPEG, 63, 102, 240);
+  REQUIRE_THROWS_AS(mw::image::WrapCudaFrame(software), std::invalid_argument);
+  auto frame = converter.CpuFrameToCuda(software);
+  WaitForFrame(frame);
+  auto image = mw::image::WrapCudaFrame(frame);
+  REQUIRE(mw::image::IsNativeFrame(image));
+  REQUIRE(mw::image::AsNativeFrame(image)->data[0] == frame->data[0]);
+  REQUIRE(mw::image::AsNativeFrame(image)->data[1] == frame->data[1]);
+  frame.Unref();
+  auto roi = image.Roi({1, 2, 16, 8}).Roi({2, 1, 8, 4});
+  REQUIRE(roi.offset() ==
+          3 * image.stride() + (format == AV_PIX_FMT_NV12 ? 3U : 6U));
+  auto clone = roi.Clone();
+  REQUIRE(mw::image::NativeFrameRoi(clone).x == 3);
+  REQUIRE(mw::image::NativeFrameRoi(clone).y == 3);
+  const auto& copy = mw::image::AsNativeFrame(clone);
+  REQUIRE(copy->data[0] != mw::image::AsNativeFrame(image)->data[0]);
+  REQUIRE(copy->pts == software->pts);
+  REQUIRE(mw::image::GetCudaFrameColor(clone).p010 ==
+          (format == AV_PIX_FMT_P010LE));
+  CheckPixels(converter.ToMat(copy), cv::Vec3b(0, 0, 255));
 }
 
 TEST_CASE("CUDA conversion honors NV12 and P010 matrix range and BGR order",
