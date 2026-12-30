@@ -139,6 +139,23 @@ LogConfig ConsoleConfig() {
   return config;
 }
 
+struct TemporaryDirectory {
+  TemporaryDirectory()
+      : path(std::filesystem::temp_directory_path() /
+             fmt::format(
+                 "mw-log-async-{}",
+                 std::chrono::steady_clock::now().time_since_epoch().count())) {
+    if (!std::filesystem::create_directory(path)) {
+      throw std::runtime_error("cannot create temporary log directory");
+    }
+  }
+  ~TemporaryDirectory() {
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+  }
+  std::filesystem::path path;
+};
+
 }  // namespace
 
 TEST_CASE(
@@ -344,22 +361,7 @@ TEST_CASE("invalid log configuration fails before publishing a logger") {
 }
 
 TEST_CASE("async file logging drains pending messages on destruction") {
-  struct TemporaryDirectory {
-    TemporaryDirectory()
-        : path(std::filesystem::temp_directory_path() /
-               fmt::format("mw-log-async-{}", std::chrono::steady_clock::now()
-                                                  .time_since_epoch()
-                                                  .count())) {
-      if (!std::filesystem::create_directory(path)) {
-        throw std::runtime_error("cannot create temporary log directory");
-      }
-    }
-    ~TemporaryDirectory() {
-      std::error_code error;
-      std::filesystem::remove_all(path, error);
-    }
-    std::filesystem::path path;
-  } temporary;
+  TemporaryDirectory temporary;
 
   const auto log_path = temporary.path / "async.log";
   constexpr int kMessageCount = 128;
@@ -389,4 +391,97 @@ TEST_CASE("async file logging drains pending messages on destruction") {
                                   message)) != std::string::npos);
   }
   CHECK(output.find("muted-message-") == std::string::npos);
+}
+
+TEST_CASE("directory logs reserve space across restarts and rotation") {
+  namespace fs = std::filesystem;
+  TemporaryDirectory temporary;
+  LogConfig config;
+  config.console.enabled = false;
+  auto& file = config.rotating_file;
+  file.enabled = true;
+  file.directory = temporary.path.string();
+  file.max_size = 512;
+  file.max_total_size = 1024;
+  const auto oldest = temporary.path / "2025-01-01_12-30-00_000.log";
+  const auto newer = temporary.path / "2025-01-01_12-30-00_001.log";
+  const auto unrelated = temporary.path / "other.log";
+  for (const auto& path : {oldest, newer, unrelated})
+    std::ofstream(path, std::ios::binary)
+        .write(std::string(300, 'a').data(), 300);
+  fs::last_write_time(oldest,
+                      fs::last_write_time(newer) - std::chrono::hours(1));
+  const auto link = temporary.path / "2024-01-01_12-30-00_000.log";
+#ifndef _WIN32
+  fs::create_symlink(unrelated, link);
+#endif
+  {
+    Logging logging(config);
+    MW_LOG_INFO_DEFAULT("first");
+  }
+  CHECK_FALSE(fs::exists(oldest));
+  CHECK(fs::exists(newer));
+  config.async.enabled = true;
+  for (int run = 0; run < 4; ++run) {
+    {
+      Logging logging(config);
+      for (int i = 0; i < 8; ++i)
+        MW_LOG_INFO_DEFAULT("run-{}-{}-{}", run, i, std::string(300, 'x'));
+    }
+    std::size_t total = 0;
+    std::string contents;
+    for (const auto& entry : fs::directory_iterator(temporary.path)) {
+      if (entry.path() == unrelated || entry.path() == link) continue;
+      CHECK(entry.file_size() <= file.max_size);
+      total += entry.file_size();
+      std::ifstream input(entry.path());
+      contents.append(std::istreambuf_iterator<char>(input), {});
+    }
+    CHECK(total <= file.max_total_size);
+    CHECK(contents.find(fmt::format("run-{}-7-", run)) != std::string::npos);
+    CHECK(contents.find(fmt::format("run-{}-6-", run)) != std::string::npos);
+  }
+  CHECK(fs::file_size(unrelated) == 300);
+#ifndef _WIN32
+  CHECK(fs::is_symlink(link));
+#endif
+}
+
+TEST_CASE("directory log limits and failures are isolated") {
+  namespace fs = std::filesystem;
+  TemporaryDirectory temporary;
+  LogConfig config;
+  config.console.enabled = false;
+  auto& file = config.rotating_file;
+  file.enabled = true;
+  file.directory = (temporary.path / "live").string();
+  file.max_size = file.max_total_size = 512;
+  SECTION("quota smaller than one segment") {
+    file.max_total_size = 511;
+    CHECK_THROWS_AS(Logging{config}, std::invalid_argument);
+  }
+  SECTION("ambiguous destination") {
+    file.path = "fixed.log";
+    CHECK_THROWS_AS(Logging{config}, std::invalid_argument);
+  }
+  SECTION("oversized record does not consume space or disable later records") {
+    Logging logging(config);
+    MW_LOG_INFO_DEFAULT("{}", std::string(1024, 'x'));
+    MW_LOG_INFO_DEFAULT("keep-this");
+    const auto entry = *fs::directory_iterator(file.directory);
+    CHECK(entry.file_size() <= file.max_size);
+    std::ifstream input(entry.path());
+    std::string line;
+    std::getline(input, line);
+    CHECK(line.find("keep-this") != std::string::npos);
+  }
+  SECTION("unavailable directory disables only file writes") {
+    std::ofstream(file.directory).put('x');
+    Logging logging(config);
+    MW_LOG_INFO_DEFAULT("cannot create directory");
+    CHECK(fs::file_size(file.directory) == 1);
+    fs::remove(file.directory);
+    MW_LOG_INFO_DEFAULT("do not retry");
+    CHECK_FALSE(fs::exists(file.directory));
+  }
 }

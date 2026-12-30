@@ -38,10 +38,18 @@ struct ConsoleConfig {
 
 struct RotatingFileConfig {
   bool enabled = false;
+  // Select exactly one destination when enabled. A fixed path uses max_files.
   std::string path;
   // Size in bytes. Size and retained file count must be positive when enabled.
   std::size_t max_size = 10 * 1024 * 1024;
   std::size_t max_files = 5;
+
+  // Exclusive directory for a single writer. On first write and rotation,
+  // reserve max_size bytes by removing oldest YYYY-MM-DD_HH-MM-SS_NNN.log
+  // files. The quota covers managed file contents only. Oversized records are
+  // rejected. I/O errors disable file output until the next initialization.
+  std::string directory;
+  std::size_t max_total_size = 200 * 1024 * 1024;
 };
 
 struct AsyncConfig {

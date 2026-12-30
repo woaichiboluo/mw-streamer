@@ -38,7 +38,7 @@ REGISTER_CODEC(mp2v_plugin);
 REGISTER_CODEC(mp2a_plugin);
 
 void Factory::registerPlugin(const CodecPlugin &plugin) {
-    MW_LOG_INFO("zlm", "Load codec: {}", getCodecName(plugin.getCodec()));
+    MW_LOG_DEBUG("zlm", "Load codec: {}", getCodecName(plugin.getCodec()));
     s_plugins[(int)(plugin.getCodec())] = &plugin;
 }
 

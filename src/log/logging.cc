@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "log/directory_file_sink.h"
 #include "log/performance.h"
 #include "mw/log.h"
 
@@ -148,17 +149,21 @@ class LoggingImpl {
     }
 
     if (config.rotating_file.enabled) {
-      if (config.rotating_file.path.empty()) {
-        throw std::invalid_argument("rotating log file path cannot be empty");
-      }
-      if (config.rotating_file.max_size == 0 ||
-          config.rotating_file.max_files == 0) {
+      const auto& file = config.rotating_file;
+      if (file.path.empty() == file.directory.empty() || file.max_size == 0)
         throw std::invalid_argument(
-            "rotating log file size and count must be greater than zero");
+            "provide one log destination and a positive file size");
+      spdlog::sink_ptr sink;
+      if (!file.directory.empty()) {
+        if (file.max_total_size < file.max_size)
+          throw std::invalid_argument("log quota must fit one file");
+        sink = std::make_shared<internal::DirectoryFileSink>(file);
+      } else {
+        if (file.max_files == 0)
+          throw std::invalid_argument("log file count must be positive");
+        sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+            file.path, file.max_size, file.max_files);
       }
-      auto sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-          config.rotating_file.path, config.rotating_file.max_size,
-          config.rotating_file.max_files);
       sink->set_level(spdlog::level::trace);
       sink->set_pattern(std::string(kLogPattern));
       sinks_.emplace_back(std::move(sink));
